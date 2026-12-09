@@ -13,7 +13,7 @@ import contextlib
 import functools
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 try:  # mcp 2.x
     from mcp.server.mcpserver import MCPServer as _Server
@@ -27,7 +27,7 @@ from . import account, catalog
 from . import watch as watching
 from .app import PORT, SITE, JlcError, Session, api_path, classify, gate, open_tab, start, status
 from .quote import prepare, summary, trace
-from . import orient, preflight
+from . import orient, preflight, rfq, rfq_attrition, rfq_stock
 
 INSTRUCTIONS = """\
 Works with the user's JLCPCB account through JLCONE, JLC's desktop app, as the user sees it: orders
@@ -40,6 +40,17 @@ logs sessions out on its own; the error then says so, and the user logs in again
 Reads are free. Anything that changes the account (opening a message marks it read; jlc_api_write)
 is only for changes the user asked for. Nothing can pay, check out or place an order: prepare it with
 jlc_quote and the user finishes it in JLCONE, where the desktop-only prices apply.
+
+For Parts Request Quote, use the JLCONE primitives: jlc_parts (with 1-based `page` pagination,
+returning price tiers, min purchase, reel qty, and attributes) for catalogue search, jlc_rfq_open
+to open the Order Guide or Parts Request Quote tab in JLCONE if not already open,
+jlc_rfq_order_guide for public Order Guide reads (1 to 5 items per call on the component-search
+tab), jlc_rfq_stock for My Parts Lib stock pools (1 to 20 exact C-codes), jlc_rfq_read to inspect
+the open Parts Request Quote draft, jlc_rfq_preview to compute an exact diff and approval digest
+without editing (supporting quantity, optional target_price and lead_days, owned_rows, and
+remove_rows), and jlc_rfq_history to read past submitted RFQ quotes. Only after explicit user
+approval of the preview diff, call jlc_rfq_apply_draft with the exact digest, parts, owned_rows,
+and remove_rows. Never submit.
 
 For anything the named tools do not cover, find the call with jlc_endpoints and make it with jlc_api;
 jlc_trace shows exactly what a page sends when the user does something once in the app."""
@@ -188,11 +199,14 @@ def jlc_alerts_log(limit: int = 50) -> list[str]:
 # --- parts, money ----------------------------------------------------------------------------
 
 @tool(READ, "Parts search")
-def jlc_parts(keyword: str, limit: int = 10) -> dict:
+def jlc_parts(keyword: str, limit: int = 10, page: int = 1) -> dict:
     """Search JLC's assembly parts library by keyword or part number: LCSC code (C...), model, package,
-    maker, basic or extended library, stock and unit price. Prefer basic parts: each extended part type
-    adds a feeder fee to an assembly order."""
-    return _with_session(lambda jlc: account.parts(jlc, keyword, limit))
+    maker, basic or extended library, stock, unit price, price tiers, min_purchase, reel_qty, and
+    attributes. Supports 1-based `page` pagination. Prefer basic parts: each extended part type adds
+    a feeder fee to an assembly order."""
+    if type(page) is not int or page < 1:
+        raise JlcError("page must be a positive integer.")
+    return _with_session(lambda jlc: account.parts(jlc, keyword, limit, page=page))
 
 
 @tool(READ, "Parts inventory")
@@ -248,6 +262,71 @@ def jlc_quote(spec_path: str) -> dict:
     lines: list[str] = []
     report = prepare(Path(spec_path).expanduser().resolve(), log=lines.append)
     return {"summary": summary(report), "log": lines, "report": report}
+
+
+@tool(CHANGE, "Open parts RFQ or Order Guide page")
+def jlc_rfq_open(page: Literal["order_guide", "request_quote"]) -> dict:
+    """Open the JLC Order Guide ('order_guide') or Parts Request Quote ('request_quote') tab in
+    JLCONE if not already open. Returns {page, url, opened, already_open}."""
+    return rfq.open_rfq_page(page)
+
+
+@tool(READ, "Read JLC public Order Guide")
+def jlc_rfq_order_guide(items: list[dict]) -> dict:
+    """Read public JLC Order Guide attrition, assembly minimum, and displayed recommendation for 1 to 5
+    items sequentially on one open https://jlcpcb.com/parts/componentSearch tab. Each item must have
+    {code, mpn, boards, per_board, side} where code is an exact uppercase C-code, mpn is nonblank,
+    boards and per_board are positive integers, and side is 'Single-Sided' or 'Double-Sided'.
+    Returns {observed_at_utc, items}. Never edits any draft or account."""
+    return rfq_attrition.read_order_guide(items)
+
+
+@tool(READ, "Read My Parts Lib stock pools")
+def jlc_rfq_stock(codes: list[str]) -> dict:
+    """Read My Parts Lib stock pools (privateStockCount, overseasStockCount, postStockCount) for 1 to 20
+    unique exact uppercase C-codes in one JLCONE session. Verifies the logged-in account does not change
+    mid-batch and returns {account_fingerprint, observed_at_utc, stock}. Never edits any draft or account."""
+    return rfq_stock.read_stock_batch(codes)
+
+
+@tool(READ, "Read an open parts RFQ draft")
+def jlc_rfq_read() -> dict:
+    """Read the already-open Parts Request Quote form without editing or opening a tab."""
+    return rfq.read()
+
+
+@tool(READ, "Preview parts RFQ draft changes")
+def jlc_rfq_preview(parts: list[dict] | None = None, owned_rows: list[dict] | None = None,
+                    remove_rows: list[dict] | None = None) -> dict:
+    """Preview parts as [{code, quantity, target_price?, lead_days?}] (exact LCSC C-code, positive
+    integer quantity, optional positive target_price up to 1000000 and integer lead_days 1..365)
+    and/or remove_rows as [{row, code}] against the open draft. Existing codes are refused unless
+    explicitly declared in owned_rows as [{row, code}] using 1-based rows from jlc_rfq_read. Show
+    the plan to the user; this tool edits nothing."""
+    return rfq.preview(parts, owned_rows, remove_rows)
+
+
+@tool(CHANGE, "Apply approved parts RFQ draft changes")
+def jlc_rfq_apply_draft(parts: list[dict] | None = None, digest: str = "",
+                        owned_rows: list[dict] | None = None,
+                        remove_rows: list[dict] | None = None) -> dict:
+    """After user approval, apply the preview digest with identical parts, ownership, and remove_rows.
+    May leave partial edits if the form changes or lookup fails; inspect the report instead of retrying
+    blindly. Never submits the RFQ. The user reviews and submits manually if they choose."""
+    return rfq.apply_draft(parts, digest, owned_rows, remove_rows)
+
+
+@tool(READ, "Read parts RFQ submission history")
+def jlc_rfq_history(limit: int = 20, page: int = 1, search: str = "") -> dict:
+    """Read past Parts Request Quote (purchase order) submissions for this account, with 1-based
+    `page` pagination (`limit` 1 to 100) and optional `search` keyword."""
+    if type(page) is not int or page < 1:
+        raise JlcError("page must be a positive integer.")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise JlcError("limit must be an integer from 1 to 100.")
+    if not isinstance(search, str):
+        raise JlcError("search must be a string.")
+    return _with_session(lambda jlc: account.rfq_history(jlc, limit=limit, page=page, search=search))
 
 
 @tool(CHANGE, "Check placements against JLC's footprints")

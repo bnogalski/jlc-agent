@@ -325,7 +325,9 @@ class Cdp:
 # header, the rotating `secretkey` from /secret/update (about 30 minutes; a stale one comes back as
 # success=false with 401 or 403), and the desktop identity the app injects as window.appClient.
 PAGE_FETCH = r"""
-(async (method, path, body, form, binary) => {
+(async (expectedOrigin, method, path, body, form, binary) => {
+  // The CDP target listing is a snapshot; check the actual document before touching credentials.
+  if (window.location.origin !== expectedOrigin) return {originMismatch: true};
   const state = (window.__jlcAgent = window.__jlcAgent || {});
   const cookie = name => {
     const hit = document.cookie.split('; ').find(c => c.startsWith(name + '='));
@@ -338,7 +340,7 @@ PAGE_FETCH = r"""
     try { const d = window.appClient.getDeviceId && window.appClient.getDeviceId(); if (typeof d === 'string' && d) headers['x-jlc-device'] = d; } catch (e) {}
   }
   const refresh = async () => {
-    const r = await fetch('/api/overseas-core-platform/secret/update', {method: 'POST', credentials: 'include',
+    const r = await fetch(expectedOrigin + '/api/overseas-core-platform/secret/update', {method: 'POST', credentials: 'include',
       headers, body: JSON.stringify({keyId: crypto.randomUUID().replace(/-/g, '')})});
     const j = await r.json().catch(() => null);
     state.secret = j && j.data && j.data.keyId; state.at = Date.now();
@@ -351,7 +353,7 @@ PAGE_FETCH = r"""
       if (form) { h['Content-Type'] = 'application/x-www-form-urlencoded'; payload = new URLSearchParams(body || {}).toString(); }
       else payload = JSON.stringify(body || {});
     }
-    const r = await fetch('/api' + path, {method, credentials: 'include', headers: h, body: payload});
+    const r = await fetch(expectedOrigin + '/api' + path, {method, credentials: 'include', headers: h, body: payload});
     if (binary) {
       const bytes = new Uint8Array(await r.arrayBuffer());
       let bin = '';
@@ -394,9 +396,11 @@ class Session:
             with WRITES_LOG.open("a", encoding="utf-8") as log:
                 log.write(json.dumps({"time": datetime.datetime.now().isoformat(timespec="seconds"),
                                       "method": method.upper(), "path": path, "body": body}, ensure_ascii=False) + "\n")
-        call = (f"{PAGE_FETCH}({json.dumps(method.upper())}, {json.dumps(path)}, {json.dumps(body)}, "
+        call = (f"{PAGE_FETCH}({json.dumps(SITE)}, {json.dumps(method.upper())}, {json.dumps(path)}, {json.dumps(body)}, "
                 f"{json.dumps(form)}, {json.dumps(binary)})")
         out = self.cdp.evaluate(call)
+        if out.get("originMismatch"):
+            raise JlcError("JLCONE tab is not on the expected JLC site; reopen the JLC site and retry.")
         if out.get("status") == 460:
             raise JlcError("JLC session expired (HTTP 460): log in again in the JLCONE window.")
         return out

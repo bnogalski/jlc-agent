@@ -172,20 +172,91 @@ def message(jlc: Session, ident: str) -> dict:
             "text": text, "raw": data}
 
 
-def parts(jlc: Session, keyword: str, limit: int = 10) -> dict:
-    """The site's own parts search: LCSC code, basic or extended, stock, unit price."""
+def parts(jlc: Session, keyword: str, limit: int = 10, *, page: int = 1) -> dict:
+    """One page of the site's parts search (pages start at 1)."""
+    if type(page) is not int or page < 1:
+        raise ValueError("page must be a positive integer")
     data = jlc.api("POST", "/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList",
-                   {"keyword": keyword, "currentPage": 1, "pageSize": limit, "searchSource": "search"})
-    page = (data or {}).get("componentPageInfo") or {}
+                   {"keyword": keyword, "currentPage": page, "pageSize": limit, "searchSource": "search"})
+    page_info = data.get("componentPageInfo") if isinstance(data, dict) else None
+    if not isinstance(page_info, dict):
+        raise JlcError("Invalid parts catalogue page")
+    total, items = page_info.get("total"), page_info.get("list")
+    if type(total) is not int or total < 0 or not isinstance(items, list):
+        raise JlcError("Invalid parts catalogue total or listing array")
     found = []
-    for item in page.get("list") or []:
-        prices = item.get("componentPrices") or []
+    for item in items:
+        if not isinstance(item, dict) or any(
+            item.get(field) is not None and not isinstance(item[field], str)
+            for field in ("componentCode", "componentModelEn", "componentSpecificationEn",
+                          "componentBrandEn", "describe")
+        ):
+            raise JlcError("Invalid parts catalogue listing")
+        library, stock = item.get("componentLibraryType"), item.get("stockCount")
+        if any(value is not None and type(value) not in (str, int) for value in (library, stock)):
+            raise JlcError("Invalid parts catalogue listing metadata")
+        prices = item.get("componentPrices")
+        if prices is not None and (not isinstance(prices, list) or any(
+            not isinstance(tier, dict) or (tier.get("productPrice") is not None
+                                            and type(tier["productPrice"]) not in (str, int, float))
+            for tier in prices
+        )):
+            raise JlcError("Invalid parts catalogue price tiers")
+        min_purchase = item.get("minPurchaseNum")
+        if type(min_purchase) is not int:
+            min_purchase = None
+        reel_qty = item.get("encapsulationNumber")
+        if type(reel_qty) is not int:
+            reel_qty = None
+        price_tiers = [
+            {
+                "min_qty": tier.get("startNumber") if type(tier.get("startNumber")) is int else None,
+                "max_qty": tier.get("endNumber") if type(tier.get("endNumber")) is int else None,
+                "price": tier.get("productPrice"),
+            }
+            for tier in (prices or [])
+        ]
+        raw_attrs = item.get("attributes")
+        attributes: dict[str, str] = {}
+        if isinstance(raw_attrs, list):
+            for attr in raw_attrs:
+                if not isinstance(attr, dict):
+                    continue
+                name = attr.get("attribute_name_en")
+                value = attr.get("attribute_value_name")
+                if isinstance(name, str) and name and isinstance(value, str):
+                    attributes[name] = value
         found.append({"code": item.get("componentCode"), "model": item.get("componentModelEn"),
                       "package": item.get("componentSpecificationEn"), "maker": item.get("componentBrandEn"),
-                      "library": LIBRARY.get(item.get("componentLibraryType"), item.get("componentLibraryType")),
-                      "stock": item.get("stockCount"), "unit_price": prices[0].get("productPrice") if prices else None,
-                      "description": item.get("describe")})
-    return {"total": page.get("total"), "parts": found}
+                      "library": LIBRARY.get(library, library),
+                      "stock": stock, "unit_price": prices[0].get("productPrice") if prices else None,
+                      "description": item.get("describe"),
+                      "min_purchase": min_purchase, "reel_qty": reel_qty,
+                      "price_tiers": price_tiers, "attributes": attributes})
+    return {"total": total, "parts": found}
+
+
+def rfq_history(jlc: Session, limit: int = 20, page: int = 1, search: str = "") -> dict:
+    """Past Parts Request Quote (purchase order) submissions for this account (pages start at 1)."""
+    if type(page) is not int or page < 1:
+        raise JlcError("page must be a positive integer.")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise JlcError("limit must be an integer from 1 to 100.")
+    if not isinstance(search, str):
+        raise JlcError("search must be a string.")
+    data = jlc.api(
+        "GET",
+        "/overseas-smt-component-order-platform/v1/overseasSmtComponentOrder/purchaseOrder/selectHistoryPurchaseOrder",
+        query={"pageNum": page, "pageSize": limit, "keyword": search},
+    )
+    payload = data if isinstance(data, dict) else {}
+    raw_quotes = payload.get("list")
+    return {
+        "total": int(payload.get("total") or 0),
+        "page": page,
+        "page_size": limit,
+        "quotes": raw_quotes if isinstance(raw_quotes, list) else [],
+    }
 
 
 def _smt_orders(jlc: Session, batch: str) -> list[dict]:

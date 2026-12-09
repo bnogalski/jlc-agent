@@ -90,15 +90,35 @@ Then ask for things like "what is JLC waiting on me for?", "when will my assembl
 | `jlc_bom`, `jlc_invoice` | Parts JLC bought and placed, at the price charged; invoice data |
 | `jlc_messages`, `jlc_message` | Messages listed without opening them; one opened in full (JLC then marks it read) |
 | `jlc_changes`, `jlc_alerts_log` | What changed since the last look; what the desktop alerts recorded |
-| `jlc_parts`, `jlc_inventory`, `jlc_parts_orders` | Parts search with basic/extended, stock and price; your stock at JLC; parts orders |
+| `jlc_parts`, `jlc_inventory`, `jlc_parts_orders` | Paginated parts search with price tiers, MOQ, reel qty and attributes; your stock at JLC; parts orders |
 | `jlc_billing`, `jlc_coupons`, `jlc_cart`, `jlc_wallet` | Payments, coupons (desktop offers included), cart, wallet |
 | `jlc_quote` | Prepare an order in the quote pages from a spec; stops before the cart |
+| `jlc_rfq_open` | Open the Order Guide or Parts Request Quote tab in JLCONE if not already open |
+| `jlc_rfq_order_guide` | Read public Order Guide attrition, assembly minimum and recommendation for 1 to 5 items |
+| `jlc_rfq_stock` | Read My Parts Lib stock pools for 1 to 20 exact C-codes |
+| `jlc_rfq_read` | Inspect the already-open Parts Request Quote draft |
+| `jlc_rfq_preview` | Preview exact C-code/quantity/target_price/lead_days/removal draft changes without editing |
+| `jlc_rfq_apply_draft` | Apply a reviewed preview to the open draft; never submits |
+| `jlc_rfq_history` | Read past Parts Request Quote submissions for this account |
 | `jlc_cpl_check` | Fit every part against JLC's own footprint; write a corrected CPL |
 | `jlc_preflight` | Every check before ordering: files, BOM, placements, spec, stock, DRC |
 | `jlc_endpoints`, `jlc_api`, `jlc_trace` | Search every call JLC's pages make; make any read; record what a page sends |
 | `jlc_api_write` | A call that changes the account, for changes you asked for |
 
 Read tools are annotated read-only. Everything else is not, so your client asks before running it.
+
+### Parts Request Quote primitives
+
+`jlc-agent` exposes minimal JLCONE interaction primitives for Parts Request Quote workflows; BOM planning, selection logic, and approvals live outside the MCP server:
+
+- **`jlc_parts(keyword, limit=10, page=1)`** — searches JLC's assembly parts library with 1-based `page` pagination, including `min_purchase`, `reel_qty`, `price_tiers`, and `attributes`.
+- **`jlc_rfq_open(page)`** — opens `"order_guide"` (`https://jlcpcb.com/parts/componentSearch`) or `"request_quote"` (`https://jlcpcb.com/parts/request-quote`) in JLCONE if not already open.
+- **`jlc_rfq_order_guide(items)`** — reads JLC's public Order Guide sequentially for 1 to 5 items (`[{code, mpn, boards, per_board, side}]`) on one open `https://jlcpcb.com/parts/componentSearch` tab in DevTools-enabled JLCONE. Returns `{observed_at_utc, items}` with `status`, `attrition`, `min_assembly`, `displayed_recommendation`, and `url`. Never edits any draft or account.
+- **`jlc_rfq_stock(codes)`** — reads My Parts Lib stock pools for 1 to 20 unique exact uppercase C-codes in one logged-in JLCONE session, verifying that the logged-in account does not change mid-batch. Returns `{account_fingerprint, observed_at_utc, stock}` with the three separate pool counters (`privateStockCount`, `overseasStockCount`, `postStockCount`) preserved as-is (`0` vs `null`).
+- **`jlc_rfq_read()`** — inspects the already-open `https://jlcpcb.com/parts/request-quote` tab (rows and 1-based row numbers) without editing or opening a tab.
+- **`jlc_rfq_preview(parts=None, owned_rows=None, remove_rows=None)`** — previews `parts` as `[{"code": "C12345", "quantity": 120, "target_price": "0.0025", "lead_days": 14}]` (where `target_price` and `lead_days` are optional) and/or `remove_rows` as `[{"row": 2, "code": "C67890"}]` against the open draft. If a desired code already exists, explicitly declare it in `owned_rows`, e.g. `[{"row": 2, "code": "C12345"}]`, only if that exact row belongs to your request. Other existing-code collisions, duplicate codes, and unresolved rows block the preview. Edits nothing and returns an approval `digest`.
+- **`jlc_rfq_apply_draft(parts=None, digest="", owned_rows=None, remove_rows=None)`** — after explicit user review of the preview diff, applies it using the exact `digest`, `parts`, `owned_rows`, and `remove_rows`. A changed tab, account, draft, or payload invalidates the preview. On a lookup or edit error, the tool reports what it verified and where it stopped; earlier edits and an unfinished row can remain, so inspect the open form before making a new preview. The tools never submit or roll back the draft; the user reviews and submits manually if they choose.
+- **`jlc_rfq_history(limit=20, page=1, search="")`** — reads past Parts Request Quote submissions for this account with 1-based pagination (`limit` 1 to 100) and optional search keyword.
 
 ## Use it from the command line
 

@@ -3,4 +3,4 @@
 Unofficial; not affiliated with or endorsed by JLCPCB.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.0+rfq.4"
