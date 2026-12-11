@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from jlc_agent import rfq_attrition as guide
+from jlc_agent import app as jlc_app, rfq_attrition as guide
 from jlc_agent.app import JlcError
 
 
@@ -75,13 +75,13 @@ class Transport:
 class TestCollector(unittest.TestCase):
     def setUp(self):
         self.transport = Transport()
-        self.devtools = self.start_patch('devtools_up', return_value=True)
-        self.tabs = self.start_patch('targets', side_effect=self.transport.targets)
+        self.devtools = self.start_patch('devtools_up', return_value=True, target=jlc_app)
+        self.tabs = self.start_patch('targets', side_effect=self.transport.targets, target=jlc_app)
         self.cdp = self.start_patch('Cdp', return_value=self.transport)
         self.start_patch('_wait', side_effect=lambda poll, seconds: poll(seconds) or poll(seconds))
 
-    def start_patch(self, name, **kwargs):
-        stub = patch.object(guide, name, **kwargs)
+    def start_patch(self, name, target=None, **kwargs):
+        stub = patch.object(target or guide, name, **kwargs)
         self.addCleanup(stub.stop)
         return stub.start()
 

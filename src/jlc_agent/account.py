@@ -8,11 +8,24 @@ message is what marks it read on the site, so it goes through the gate as a logg
 from __future__ import annotations
 
 import datetime
+import math
 import re
 from pathlib import Path
 from typing import Any
 
 from .app import DATA, JlcError, Session
+
+_POOL_FIELDS = ("privateStockCount", "overseasStockCount", "postStockCount")
+_CODE_RE = re.compile(r"C[0-9]{1,51}")
+MAX_STOCK_CODES = 20
+
+
+def total_pages(total: int, page_size: int) -> int:
+    return math.ceil(total / page_size) if total > 0 and page_size > 0 else 0
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 CHINA = datetime.timezone(datetime.timedelta(hours=8))
 KIND = {"order_pcb": "PCB", "order_smt": "PCBA", "order_steel": "stencil", "order_tdp": "3D print",
@@ -172,12 +185,19 @@ def message(jlc: Session, ident: str) -> dict:
             "text": text, "raw": data}
 
 
-def parts(jlc: Session, keyword: str, limit: int = 10, *, page: int = 1) -> dict:
+def parts(jlc: Session | None, keyword: str, limit: int = 10, *, page: int = 1) -> dict:
     """One page of the site's parts search (pages start at 1)."""
+    if not isinstance(keyword, str) or not keyword.strip():
+        raise JlcError("keyword must be a nonblank string.")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise JlcError("limit must be an integer from 1 to 100.")
     if type(page) is not int or page < 1:
-        raise ValueError("page must be a positive integer")
+        raise JlcError("page must be a positive integer.")
+    if jlc is None:
+        with Session() as live:
+            return parts(live, keyword, limit, page=page)
     data = jlc.api("POST", "/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList",
-                   {"keyword": keyword, "currentPage": page, "pageSize": limit, "searchSource": "search"})
+                   {"keyword": keyword.strip(), "currentPage": page, "pageSize": limit, "searchSource": "search"})
     page_info = data.get("componentPageInfo") if isinstance(data, dict) else None
     if not isinstance(page_info, dict):
         raise JlcError("Invalid parts catalogue page")
@@ -206,9 +226,9 @@ def parts(jlc: Session, keyword: str, limit: int = 10, *, page: int = 1) -> dict
             for tier in prices
         )):
             raise JlcError("Invalid parts catalogue price tiers")
-        min_purchase = item.get("minPurchaseNum")
-        if type(min_purchase) is not int:
-            min_purchase = None
+        min_order = item.get("minPurchaseNum")
+        if type(min_order) is not int:
+            min_order = None
         reel_qty = item.get("encapsulationNumber")
         if type(reel_qty) is not int:
             reel_qty = None
@@ -235,12 +255,18 @@ def parts(jlc: Session, keyword: str, limit: int = 10, *, page: int = 1) -> dict
                       "library": LIBRARY.get(library, library),
                       "stock": stock, "unit_price": prices[0].get("productPrice") if prices else None,
                       "description": item.get("describe"),
-                      "min_purchase": min_purchase, "reel_qty": reel_qty,
+                      "min_order": min_order, "reel_qty": reel_qty,
                       "price_tiers": price_tiers, "attributes": attributes})
-    return {"total": total, "parts": found}
+    return {
+        "total": total,
+        "page": page,
+        "page_size": limit,
+        "total_pages": total_pages(total, limit),
+        "parts": found,
+    }
 
 
-def rfq_history(jlc: Session, limit: int = 20, page: int = 1, search: str = "") -> dict:
+def rfq_history(jlc: Session | None, limit: int = 20, page: int = 1, search: str = "") -> dict:
     """Past Parts Request Quote (purchase order) submissions for this account (pages start at 1)."""
     if type(page) is not int or page < 1:
         raise JlcError("page must be a positive integer.")
@@ -248,6 +274,9 @@ def rfq_history(jlc: Session, limit: int = 20, page: int = 1, search: str = "") 
         raise JlcError("limit must be an integer from 1 to 100.")
     if not isinstance(search, str):
         raise JlcError("search must be a string.")
+    if jlc is None:
+        with Session() as live:
+            return rfq_history(live, limit=limit, page=page, search=search)
     data = jlc.api(
         "GET",
         "/overseas-smt-component-order-platform/v1/overseasSmtComponentOrder/purchaseOrder/selectHistoryPurchaseOrder",
@@ -255,10 +284,12 @@ def rfq_history(jlc: Session, limit: int = 20, page: int = 1, search: str = "") 
     )
     payload = data if isinstance(data, dict) else {}
     raw_quotes = payload.get("list")
+    total = int(payload.get("total") or 0)
     return {
-        "total": int(payload.get("total") or 0),
+        "total": total,
         "page": page,
         "page_size": limit,
+        "total_pages": total_pages(total, limit),
         "quotes": raw_quotes if isinstance(raw_quotes, list) else [],
     }
 
@@ -374,8 +405,73 @@ def inventory(jlc: Session, search: str = "", limit: int = 50) -> list[dict]:
     return [{"code": r.get("componentCode"), "model": r.get("componentModel") or r.get("componentModelEn"),
              # privateStockCount is the field JLC returns; 0 must stay 0
              "in_stock": next((r[k] for k in ("privateStockCount", "stockNumber", "stockCount", "canUseNumber")
-                               if r.get(k) is not None), None), "row": r}
+                               if r.get(k) is not None), None),
+             "private_stock": r.get("privateStockCount"),
+             "overseas_stock": r.get("overseasStockCount"),
+             "post_stock": r.get("postStockCount"),
+             "row": r}
             for r in (data or {}).get("list") or []]
+
+
+def read_stock(jlc: Session, code: str) -> dict:
+    """Read one exact C-code's My Parts Lib stock pools with strict evidence validation."""
+    result = {"code": code, "status": "invalid", **dict.fromkeys(_POOL_FIELDS)}
+    if not isinstance(code, str) or not _CODE_RE.fullmatch(code):
+        return result
+    matches = [row for row in inventory(jlc, search=code) if row.get("code") == code]
+    if not matches:
+        return {**result, "status": "missing"}
+    if len(matches) > 1:
+        return {**result, "status": "ambiguous"}
+    raw = matches[0].get("row")
+    if not isinstance(raw, dict) or not any(field in raw for field in _POOL_FIELDS):
+        return result
+    counts = {field: raw.get(field) for field in _POOL_FIELDS}
+    if any(count is not None and (type(count) is not int or count < 0) for count in counts.values()):
+        return result
+    return {**result, **counts, "status": "observed"}
+
+
+def read_stock_batch(codes: list[str]) -> dict:
+    """Read 1 to 20 unique exact C-codes in one session and verify the account never changes mid-batch."""
+    from . import rfq
+
+    if not isinstance(codes, list) or not 1 <= len(codes) <= MAX_STOCK_CODES:
+        raise JlcError(f"Stock read requires a list of 1 to {MAX_STOCK_CODES} unique exact C-codes.")
+    seen: set[str] = set()
+    for code in codes:
+        if not isinstance(code, str) or not _CODE_RE.fullmatch(code):
+            raise JlcError(f"Invalid C-code {code!r}; expected an exact uppercase C-code.")
+        if code in seen:
+            raise JlcError(f"Duplicate C-code {code} in stock batch.")
+        seen.add(code)
+    with Session() as session:
+        draft = rfq.Draft(session.target, session.cdp)
+        account_fingerprint = draft.account()
+        stock: dict[str, dict] = {}
+        for code in codes:
+            record = read_stock(session, code)
+            if draft.account() != account_fingerprint:
+                raise JlcError("Logged-in account changed while reading stock; discard this batch and recheck login.")
+            stock[code] = record
+    return {
+        "account_fingerprint": account_fingerprint,
+        "observed_at_utc": _utc_now(),
+        "stock": stock,
+    }
+
+
+def query_inventory(search: str = "", limit: int = 50, codes: list[str] | None = None) -> list[dict] | dict:
+    """Unified My Parts Lib reader: free-text list or strict 1..20 C-code stock pool batch."""
+    if codes is not None:
+        return read_stock_batch(codes)
+    if not isinstance(search, str):
+        raise JlcError("search must be a string.")
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise JlcError("limit must be an integer from 1 to 200.")
+    with Session() as session:
+        rows = inventory(session, search, limit)
+    return [{k: v for k, v in r.items() if k != "row"} for r in rows]
 
 
 def parts_orders(jlc: Session, search: str = "", limit: int = 10) -> list[dict]:

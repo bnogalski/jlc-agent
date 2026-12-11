@@ -3,16 +3,16 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from jlc_agent import rfq_global
+from jlc_agent import app as jlc_app, rfq_global
 from jlc_agent.app import JlcError
 
 
 class ActiveBomIdTest(unittest.TestCase):
     def test_returns_none_when_devtools_down_or_oserror(self):
-        with patch.object(rfq_global, "devtools_up", return_value=False):
+        with patch.object(jlc_app, "devtools_up", return_value=False):
             self.assertIsNone(rfq_global.active_bom_id())
-        with patch.object(rfq_global, "devtools_up", return_value=True), \
-                patch.object(rfq_global, "targets", side_effect=OSError("boom")):
+        with patch.object(jlc_app, "devtools_up", return_value=True), \
+                patch.object(jlc_app, "targets", side_effect=OSError("boom")):
             self.assertIsNone(rfq_global.active_bom_id())
 
     def test_extracts_file_access_id_from_bom_tool_tab(self):
@@ -22,8 +22,8 @@ class ActiveBomIdTest(unittest.TestCase):
             {"type": "page", "url": "https://jlcpcb.com/parts/bom-tool-res/?fileAccessId="},
             {"type": "webview", "url": "https://jlcpcb.com/parts/bom-tool-res/?fileAccessId=bom-abc-123&foo=1"},
         ]
-        with patch.object(rfq_global, "devtools_up", return_value=True), \
-                patch.object(rfq_global, "targets", return_value=tabs):
+        with patch.object(jlc_app, "devtools_up", return_value=True), \
+                patch.object(jlc_app, "targets", return_value=tabs):
             self.assertEqual(rfq_global.active_bom_id(), "bom-abc-123")
 
 
@@ -109,7 +109,12 @@ class GlobalSearchTest(unittest.TestCase):
         result = rfq_global.search_global(jlc, "  STM32G0B1CBT6  ", limit=10, page=2)
         self.assertEqual(result["total"], 42)
         self.assertEqual(result["page"], 2)
+        self.assertEqual(result["page_size"], 10)
         self.assertEqual(result["total_pages"], 5)
+        self.assertEqual(result["providers"], [
+            {"id": "digikey", "name": "DigiKey"},
+            {"id": "mouser", "name": "Mouser"},
+        ])
         self.assertEqual(len(result["parts"]), 1)
         part = result["parts"][0]
         self.assertEqual(part["mpn"], "STM32G0B1CBT6")
@@ -152,7 +157,14 @@ class GlobalSearchTest(unittest.TestCase):
         jlc = MagicMock()
         jlc.api.return_value = {"totalRow": 0, "currentPage": 1, "totalPage": 0, "shopComponentSearchVoList": []}
         result = rfq_global.search_global(jlc, "NE555", providers_list=[" digikey ", "mouser"], limit=5, page=1)
-        self.assertEqual(result, {"total": 0, "page": 1, "total_pages": 0, "parts": []})
+        self.assertEqual(result, {
+            "total": 0,
+            "page": 1,
+            "page_size": 5,
+            "total_pages": 0,
+            "providers": [{"id": "digikey"}, {"id": "mouser"}],
+            "parts": [],
+        })
         jlc.api.assert_called_once_with(
             "POST",
             "/overseas-smt-component-order-platform/v1/overseasSmtComponentOrder/componentSearch/shopComponentFuzzySearch",
@@ -164,11 +176,21 @@ class GlobalSearchTest(unittest.TestCase):
             },
         )
 
+    def test_search_global_empty_keyword_lists_providers(self):
+        jlc = MagicMock()
+        jlc.api.return_value = [{"itemValue": "digikey", "itemName": "DigiKey"}]
+        self.assertEqual(
+            rfq_global.search_global(jlc, ""),
+            {"providers": [{"id": "digikey", "name": "DigiKey"}]},
+        )
+        jlc.api.assert_called_once_with(
+            "GET",
+            "/overseas-smt-component-order-platform/v1/overseasSmtComponentOrder/componentSearch/selectShopProviders",
+        )
+
     def test_search_global_validation_errors(self):
         jlc = MagicMock()
         for kwargs in (
-            {"keyword": ""},
-            {"keyword": "   "},
             {"keyword": 123},
             {"keyword": "OPN", "limit": 0},
             {"keyword": "OPN", "limit": 51},
@@ -330,16 +352,31 @@ class BomFilesAndReadTest(unittest.TestCase):
         self.assertNotIn("jlc_matched", compact)
         self.assertEqual(compact["counts"], full["counts"])
 
-    def test_bom_read_missing_bom_id_and_validation(self):
+    def test_bom_read_missing_bom_id_falls_back_to_files_and_validation(self):
         jlc = MagicMock()
+        jlc.api.return_value = {"total": 1, "list": [{
+            "bomMatchFileRecordAccessId": "bom-1",
+            "bomFileName": "board.csv",
+            "fileAccessId": "f-1",
+            "createTime": None,
+            "manualFlag": 0,
+        }]}
         with patch.object(rfq_global, "active_bom_id", return_value=None):
-            with self.assertRaisesRegex(JlcError, "jlc_bom_files"):
-                rfq_global.bom_read(jlc)
+            fallback = rfq_global.bom_read(jlc)
+            listed = rfq_global.bom_read(jlc, list_files=True, limit=10, page=1)
+        self.assertIsNone(fallback["bom_id"])
+        self.assertEqual(fallback["files"][0]["bom_id"], "bom-1")
+        self.assertEqual(listed["page_size"], 10)
+        self.assertEqual(listed["total_pages"], 1)
+
+        jlc.api.reset_mock()
         for kwargs in (
             {"bom_id": "bom-1", "boards": 0},
             {"bom_id": "bom-1", "boards": 100001},
             {"bom_id": "bom-1", "boards": True},
             {"bom_id": "bom-1", "only_unmatched": "yes"},
+            {"list_files": "yes"},
+            {"list_files": True, "limit": 0},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(JlcError):
                 rfq_global.bom_read(jlc, **kwargs)
@@ -397,8 +434,8 @@ class BomMatchPartTest(unittest.TestCase):
 
         tabs = [{"type": "webview", "url": "https://jlcpcb.com/parts/bom-tool-res/?fileAccessId=bom-9",
                  "webSocketDebuggerUrl": "ws://127.0.0.1:9339/page/1"}]
-        with patch.object(rfq_global, "devtools_up", return_value=True), \
-                patch.object(rfq_global, "targets", return_value=tabs), \
+        with patch.object(jlc_app, "devtools_up", return_value=True), \
+                patch.object(jlc_app, "targets", return_value=tabs), \
                 patch.object(rfq_global, "Cdp", return_value=fake_cdp):
             result = rfq_global.bom_match_part(
                 jlc,
@@ -469,7 +506,7 @@ class BomMatchPartTest(unittest.TestCase):
         }
         jlc.api.side_effect = [self._unmatched_response(), None, readback_raw]
 
-        with patch.object(rfq_global, "devtools_up", return_value=False):
+        with patch.object(jlc_app, "devtools_up", return_value=False):
             result = rfq_global.bom_match_part(
                 jlc,
                 bom_row_id="row-42",
@@ -532,8 +569,8 @@ class BomMatchPartTest(unittest.TestCase):
         jlc.api.side_effect = [self._unmatched_response(), None, readback_raw]
         tabs = [{"type": "page", "url": "https://jlcpcb.com/parts/bom-tool-res/?fileAccessId=bom-9",
                  "webSocketDebuggerUrl": "ws://127.0.0.1:9339/page/1"}]
-        with patch.object(rfq_global, "devtools_up", return_value=True), \
-                patch.object(rfq_global, "targets", return_value=tabs), \
+        with patch.object(jlc_app, "devtools_up", return_value=True), \
+                patch.object(jlc_app, "targets", return_value=tabs), \
                 patch.object(rfq_global, "Cdp", side_effect=RuntimeError("ws dropped")):
             result = rfq_global.bom_match_part(
                 jlc,

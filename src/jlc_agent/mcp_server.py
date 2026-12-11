@@ -9,8 +9,10 @@ so a client asks before running it. No tool can pay, check out or create an orde
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import functools
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -27,7 +29,7 @@ from . import account, catalog
 from . import watch as watching
 from .app import PORT, SITE, JlcError, Session, api_path, classify, gate, open_tab, start, status
 from .quote import prepare, summary, trace
-from . import orient, preflight, rfq, rfq_attrition, rfq_global, rfq_stock
+from . import orient, preflight, rfq, rfq_attrition, rfq_global
 
 INSTRUCTIONS = """\
 Works with the user's JLCPCB account through JLCONE, JLC's desktop app, as the user sees it: orders
@@ -41,32 +43,63 @@ Reads are free. Anything that changes the account (opening a message marks it re
 is only for changes the user asked for. Nothing can pay, check out or place an order: prepare it with
 jlc_quote and the user finishes it in JLCONE, where the desktop-only prices apply.
 
-For Parts Request Quote, use the JLCONE primitives: jlc_parts (with 1-based `page` pagination,
-returning price tiers, min purchase, reel qty, and attributes) for catalogue search, jlc_rfq_open
-to open the Order Guide or Parts Request Quote tab in JLCONE if not already open,
-jlc_rfq_order_guide for public Order Guide reads (1 to 5 items per call on the component-search
-tab), jlc_rfq_stock for My Parts Lib stock pools (1 to 20 exact C-codes), jlc_rfq_read to inspect
-the open Parts Request Quote draft, jlc_rfq_preview to compute an exact diff and approval digest
-without editing (supporting quantity, optional target_price and lead_days, owned_rows, and
-remove_rows), and jlc_rfq_history to read past submitted RFQ quotes. Only after explicit user
-approval of the preview diff, call jlc_rfq_apply_draft with the exact digest, parts, owned_rows,
-and remove_rows. Never submit.
+For Parts Request Quote (RFQ):
+- jlc_open opens 'order_guide', 'request_quote', 'bom_tool', a batch number (W...), or any jlcpcb.com URL.
+- jlc_parts searches JLCPCB's SMT catalogue (1-based `page`, returning `price_tiers`, `min_order`,
+  `reel_qty`, and `attributes`).
+- jlc_inventory searches My Parts Lib, or with `codes=[...]` (1 to 20 exact uppercase C-codes) reads
+  exact stock pools (`privateStockCount`, `overseasStockCount`, `postStockCount`) with account check.
+- jlc_rfq_order_guide reads public Order Guide attrition, min assembly, and recommendation (1 to 5 items).
+- jlc_rfq_read inspects the open Parts Request Quote draft; jlc_rfq_preview computes an exact diff and
+  approval digest without editing (`quantity`, optional `target_price` and `lead_days`, `owned_rows`,
+  `remove_rows`); jlc_rfq_history reads past submitted RFQ quotes.
+- Only after explicit user approval of the preview diff, call jlc_rfq_apply_draft with the exact digest,
+  parts, owned_rows, and remove_rows. Never submit.
 
-For Global Sourcing search and BOM Tool matching, use jlc_global_providers to list distributors,
-jlc_global_search to search parts across selected or all providers, jlc_bom_files to list uploaded
-BOM Tool files (and detect any open BOM Tool result tab), jlc_bom_read to inspect matched and
-unmatched BOM rows, and jlc_bom_match_part (only when the user asks to match a row) to bind a BOM
-row to a Global Sourcing offer or a JLCPCB part and refresh the open BOM Tool tab.
+For Global Sourcing and BOM Tool matching:
+- jlc_global_search searches across selected or all distributors (pass `keyword=""` to list providers).
+- jlc_bom_tool_read inspects matched and unmatched rows for an open or named BOM Tool file (or lists
+  uploaded BOM Tool files when `list_files=True` or no BOM tab is open).
+- jlc_bom_tool_match (only when the user asks) matches a BOM row to a Global Sourcing offer or JLCPCB
+  part, verifies on readback, and refreshes the open BOM Tool tab.
 
 For anything the named tools do not cover, find the call with jlc_endpoints and make it with jlc_api;
 jlc_trace shows exactly what a page sends when the user does something once in the app."""
 
-server = _Server(name="jlc-agent", instructions=INSTRUCTIONS)
+RFQ_INSTRUCTIONS = """\
+Focused JLCPCB Parts Request Quote (RFQ), Global Sourcing, and BOM Tool MCP profile through JLCONE.
+
+Start with jlc_status (and jlc_start if needed). Use jlc_open('order_guide' | 'request_quote' | 'bom_tool')
+to open JLCONE tabs. Search JLCPCB parts with jlc_parts, My Parts Lib pools with jlc_inventory(codes=[...]),
+and Global Sourcing distributors/offers with jlc_global_search (keyword='' lists providers). Read BOM Tool
+files and match buckets with jlc_bom_tool_read and bind rows (with user approval) via jlc_bom_tool_match.
+For RFQ drafts: jlc_rfq_order_guide, jlc_rfq_read, jlc_rfq_preview -> explicit user approval ->
+jlc_rfq_apply_draft (never submits), and jlc_rfq_history for past submissions."""
+
+RFQ_PROFILE_TOOLS = frozenset({
+    "jlc_status",
+    "jlc_start",
+    "jlc_open",
+    "jlc_parts",
+    "jlc_inventory",
+    "jlc_rfq_order_guide",
+    "jlc_rfq_read",
+    "jlc_rfq_preview",
+    "jlc_rfq_apply_draft",
+    "jlc_rfq_history",
+    "jlc_global_search",
+    "jlc_bom_tool_read",
+    "jlc_bom_tool_match",
+})
+
+PROFILES = ("full", "rfq")
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 LOCAL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+
+_REGISTERED_TOOLS: list[tuple[str, str, ToolAnnotations, Callable]] = []
 
 
 def tool(annotations: ToolAnnotations, title: str) -> Callable:
@@ -81,8 +114,24 @@ def tool(annotations: ToolAnnotations, title: str) -> Callable:
                     return fn(*args, **kwargs)
                 except JlcError as error:
                     raise ToolError(str(error)) from None
-        return server.tool(name=fn.__name__, title=title, annotations=annotations)(wrapped)
+        _REGISTERED_TOOLS.append((fn.__name__, title, annotations, wrapped))
+        return wrapped
     return register
+
+
+def build_server(profile: Literal["full", "rfq"] = "full") -> _Server:
+    """Build an MCP server instance exposing either all tools ('full') or the focused RFQ set ('rfq')."""
+    if profile not in PROFILES:
+        raise ValueError(f"Unsupported MCP profile {profile!r}; expected one of {PROFILES}.")
+    inst = _Server(
+        name="jlc-agent",
+        instructions=RFQ_INSTRUCTIONS if profile == "rfq" else INSTRUCTIONS,
+    )
+    for name, title, annotations, fn in _REGISTERED_TOOLS:
+        if profile == "rfq" and name not in RFQ_PROFILE_TOOLS:
+            continue
+        inst.tool(name=name, title=title, annotations=annotations)(fn)
+    return inst
 
 
 def _with_session(read: Callable[[Session], Any]) -> Any:
@@ -110,11 +159,10 @@ def jlc_start(restart: bool = False) -> str:
 
 
 @tool(CHANGE, "Show in JLCONE")
-def jlc_open(what: str) -> str:
-    """Show an order batch (its W... number) or any jlcpcb.com URL in the JLCONE window, for the user."""
-    url = what if what.startswith("http") else f"{SITE}/user-center/orderDetails?batchNum={what}"
-    open_tab(url)
-    return f"opened in JLCONE: {url}"
+def jlc_open(what: str, wait_ready: bool = True) -> dict:
+    """Open a named shortcut ('order_guide', 'request_quote', 'bom_tool'), an order batch (W...),
+    or any jlcpcb.com URL in JLCONE. Returns {what, url, opened, already_open}."""
+    return rfq.open_page(what, wait_ready=wait_ready)
 
 
 # --- orders ----------------------------------------------------------------------------------
@@ -207,19 +255,19 @@ def jlc_alerts_log(limit: int = 50) -> list[str]:
 @tool(READ, "Parts search")
 def jlc_parts(keyword: str, limit: int = 10, page: int = 1) -> dict:
     """Search JLC's assembly parts library by keyword or part number: LCSC code (C...), model, package,
-    maker, basic or extended library, stock, unit price, price tiers, min_purchase, reel_qty, and
-    attributes. Supports 1-based `page` pagination. Prefer basic parts: each extended part type adds
-    a feeder fee to an assembly order."""
-    if type(page) is not int or page < 1:
-        raise JlcError("page must be a positive integer.")
-    return _with_session(lambda jlc: account.parts(jlc, keyword, limit, page=page))
+    maker, basic or extended library, stock, unit price, price tiers, min_order, reel_qty, and
+    attributes. Supports 1-based `page` pagination and returns {total, page, page_size, total_pages, parts}.
+    Prefer basic parts: each extended part type adds a feeder fee to an assembly order."""
+    return account.parts(None, keyword, limit, page=page)
 
 
 @tool(READ, "Parts inventory")
-def jlc_inventory(search: str = "", limit: int = 50) -> list[dict]:
-    """Parts JLC holds in stock for this account (bought earlier), usable in assembly orders."""
-    rows = _with_session(lambda jlc: account.inventory(jlc, search, limit))
-    return [{k: v for k, v in r.items() if k != "row"} for r in rows]
+def jlc_inventory(search: str = "", limit: int = 50, codes: list[str] | None = None) -> list[dict] | dict:
+    """Read My Parts Lib stock held for this account. With no `codes`, searches by free text (`search`,
+    `limit` 1 to 200) and returns rows with `in_stock` and pool counts (`private_stock`, `overseas_stock`,
+    `post_stock`). With `codes` (1 to 20 unique exact uppercase C-codes), verifies the logged-in account
+    does not change mid-batch and returns `{account_fingerprint, observed_at_utc, stock}`."""
+    return account.query_inventory(search=search, limit=limit, codes=codes)
 
 
 @tool(READ, "Parts orders")
@@ -270,13 +318,6 @@ def jlc_quote(spec_path: str) -> dict:
     return {"summary": summary(report), "log": lines, "report": report}
 
 
-@tool(CHANGE, "Open parts RFQ or Order Guide page")
-def jlc_rfq_open(page: Literal["order_guide", "request_quote"]) -> dict:
-    """Open the JLC Order Guide ('order_guide') or Parts Request Quote ('request_quote') tab in
-    JLCONE if not already open. Returns {page, url, opened, already_open}."""
-    return rfq.open_rfq_page(page)
-
-
 @tool(READ, "Read JLC public Order Guide")
 def jlc_rfq_order_guide(items: list[dict]) -> dict:
     """Read public JLC Order Guide attrition, assembly minimum, and displayed recommendation for 1 to 5
@@ -285,14 +326,6 @@ def jlc_rfq_order_guide(items: list[dict]) -> dict:
     boards and per_board are positive integers, and side is 'Single-Sided' or 'Double-Sided'.
     Returns {observed_at_utc, items}. Never edits any draft or account."""
     return rfq_attrition.read_order_guide(items)
-
-
-@tool(READ, "Read My Parts Lib stock pools")
-def jlc_rfq_stock(codes: list[str]) -> dict:
-    """Read My Parts Lib stock pools (privateStockCount, overseasStockCount, postStockCount) for 1 to 20
-    unique exact uppercase C-codes in one JLCONE session. Verifies the logged-in account does not change
-    mid-batch and returns {account_fingerprint, observed_at_utc, stock}. Never edits any draft or account."""
-    return rfq_stock.read_stock_batch(codes)
 
 
 @tool(READ, "Read an open parts RFQ draft")
@@ -326,54 +359,37 @@ def jlc_rfq_apply_draft(parts: list[dict] | None = None, digest: str = "",
 def jlc_rfq_history(limit: int = 20, page: int = 1, search: str = "") -> dict:
     """Read past Parts Request Quote (purchase order) submissions for this account, with 1-based
     `page` pagination (`limit` 1 to 100) and optional `search` keyword."""
-    if type(page) is not int or page < 1:
-        raise JlcError("page must be a positive integer.")
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise JlcError("limit must be an integer from 1 to 100.")
-    if not isinstance(search, str):
-        raise JlcError("search must be a string.")
-    return _with_session(lambda jlc: account.rfq_history(jlc, limit=limit, page=page, search=search))
+    return account.rfq_history(None, limit=limit, page=page, search=search)
 
 
-@tool(READ, "List Global Sourcing providers")
-def jlc_global_providers() -> list[dict]:
-    """List available JLCPCB Global Sourcing distributors (id and display name)."""
-    return _with_session(rfq_global.providers)
-
-
-@tool(READ, "Search Global Sourcing parts")
-def jlc_global_search(keyword: str, providers: list[str] | None = None, limit: int = 10,
+@tool(READ, "Search Global Sourcing parts or list providers")
+def jlc_global_search(keyword: str = "", providers: list[str] | None = None, limit: int = 10,
                       page: int = 1) -> dict:
-    """Search JLCPCB Global Sourcing parts across selected provider IDs (or all available providers
-    when omitted), with 1-based `page` pagination (`limit` 1 to 50). Returns parts with distributor
-    offers, stock, MOQ, lead time, attrition, and price tiers."""
-    rfq_global._validate_search_global(keyword, providers, limit, page)
-    return _with_session(
-        lambda jlc: rfq_global.search_global(jlc, keyword, providers_list=providers, limit=limit, page=page)
-    )
+    """Search JLCPCB Global Sourcing across selected provider IDs (or all available providers when
+    omitted), with 1-based `page` pagination (`limit` 1 to 50). Pass `keyword=""` to list all
+    available distributors without searching. Returns {total, page, page_size, total_pages, providers, parts}."""
+    return rfq_global.search_global(None, keyword, providers_list=providers, limit=limit, page=page)
 
 
-@tool(READ, "List BOM Tool files")
-def jlc_bom_files(limit: int = 20, page: int = 1) -> dict:
-    """List uploaded BOM Tool files (`limit` 1 to 100, 1-based `page`) and report `active_bom_id`
-    if a JLCONE BOM Tool result tab is currently open."""
-    rfq_global._validate_bom_files(limit, page)
-    return _with_session(lambda jlc: rfq_global.bom_files(jlc, limit=limit, page=page))
-
-
-@tool(READ, "Read BOM Tool match results")
-def jlc_bom_read(bom_id: str | None = None, boards: int = 5, only_unmatched: bool = False) -> dict:
-    """Read BOM Tool match results for `bom_id` (or the currently open BOM Tool result tab when
-    omitted) for `boards` boards (1 to 100000). Returns bucket counts, `not_matched`,
-    `global_sourcing`, `not_selected`, and (unless `only_unmatched=True`) `jlc_matched`."""
-    rfq_global._validate_bom_read(bom_id, boards, only_unmatched)
-    return _with_session(
-        lambda jlc: rfq_global.bom_read(jlc, bom_id=bom_id, boards=boards, only_unmatched=only_unmatched)
+@tool(READ, "Read BOM Tool results or list uploaded BOM files")
+def jlc_bom_tool_read(bom_id: str | None = None, boards: int = 5, only_unmatched: bool = False,
+                      list_files: bool = False, limit: int = 20, page: int = 1) -> dict:
+    """Read BOM Tool match results for `bom_id` (or the currently open BOM Tool tab when omitted) for
+    `boards` boards (1 to 100000). Pass `list_files=True` (or omit `bom_id` when no BOM Tool tab is
+    open) to list uploaded BOM Tool files (`limit` 1 to 100, 1-based `page`) and detect `active_bom_id`."""
+    return rfq_global.bom_read(
+        None,
+        bom_id=bom_id,
+        boards=boards,
+        only_unmatched=only_unmatched,
+        list_files=list_files,
+        limit=limit,
+        page=page,
     )
 
 
 @tool(CHANGE, "Match a BOM Tool row to a Global Sourcing or JLCPCB part")
-def jlc_bom_match_part(
+def jlc_bom_tool_match(
     bom_row_id: str,
     source: Literal["global", "jlcpcb"],
     code: str | None = None,
@@ -390,7 +406,8 @@ def jlc_bom_match_part(
     `provider`, `provider_part`, `mpn`, `maker`, optional `code` and `source_part_id`) or a JLCPCB
     library part (`source="jlcpcb"`, requiring exact uppercase `code` and `mpn`, optional
     `description`), verify the update on readback, and best-effort refresh the open BOM Tool tab."""
-    rfq_global._validate_bom_match_part(
+    return rfq_global.bom_match_part(
+        None,
         bom_row_id=bom_row_id,
         source=source,
         bom_id=bom_id,
@@ -402,22 +419,6 @@ def jlc_bom_match_part(
         provider_part=provider_part,
         source_part_id=source_part_id,
         description=description,
-    )
-    return _with_session(
-        lambda jlc: rfq_global.bom_match_part(
-            jlc,
-            bom_row_id=bom_row_id,
-            source=source,
-            bom_id=bom_id,
-            boards=boards,
-            code=code,
-            mpn=mpn,
-            maker=maker,
-            provider=provider,
-            provider_part=provider_part,
-            source_part_id=source_part_id,
-            description=description,
-        )
     )
 
 
@@ -532,8 +533,23 @@ def jlc_trace(seconds: float = 30, match: str | None = None, open_url: str | Non
     return trace(seconds, match, show=lambda line: None, open_url=open_url)
 
 
-def main() -> None:
-    server.run("stdio")
+server = build_server("full")
+
+
+def main(argv: list[str] | None = None, *, profile: str | None = None) -> None:
+    if profile is None:
+        parser = argparse.ArgumentParser(prog="jlc-agent-mcp", description="Run the jlc-agent MCP server.")
+        parser.add_argument(
+            "--profile",
+            choices=PROFILES,
+            default=os.environ.get("JLC_MCP_PROFILE", "full"),
+            help="Tool profile: 'full' (all tools, default) or 'rfq' (focused RFQ, Global Sourcing, and BOM Tool).",
+        )
+        args = parser.parse_args(argv)
+        selected = args.profile
+    else:
+        selected = profile
+    build_server(selected).run("stdio")
 
 
 if __name__ == "__main__":

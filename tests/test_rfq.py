@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from jlc_agent import rfq
+from jlc_agent import app as jlc_app, rfq
 from jlc_agent.app import JlcError
 
 
@@ -111,11 +111,13 @@ class TestRfq(unittest.TestCase):
         self.cdp = FakeCdp()
         self.tab = dict(type='page', url=rfq.URL, id='rfq', webSocketDebuggerUrl='fake')
         self.mock_patch('devtools_up', True)
-        self.targets = self.mock_patch('targets', [self.tab])
+        self.mock_patch('devtools_up', True, target=jlc_app)
+        self.targets = self.mock_patch('targets', [self.tab], target=jlc_app)
         self.Cdp = self.mock_patch('Cdp', self.cdp)
+        self.app_Cdp = self.mock_patch('Cdp', self.cdp, target=jlc_app)
 
-    def mock_patch(self, name, value):
-        patcher = patch.object(rfq, name, return_value=value)
+    def mock_patch(self, name, value, target=None):
+        patcher = patch.object(target or rfq, name, return_value=value)
         self.addCleanup(patcher.stop)
         return patcher.start()
 
@@ -355,23 +357,29 @@ class TestRfq(unittest.TestCase):
         self.assertEqual(self.cdp.rows, [row()])
         self.assertEqual(self.cdp.edits, [('add', None, None), ('remove', 0, None)])
 
-    def test_open_rfq_page(self):
+    def test_open_page(self):
         with self.assertRaisesRegex(JlcError, 'order_guide'):
-            rfq.open_rfq_page('invalid')
-        self.Cdp.assert_not_called()
+            rfq.open_page('   ')
+        self.app_Cdp.assert_not_called()
 
-        # Already open: exact request_quote and query-bearing order_guide.
+        # Already open: exact request_quote, query-bearing order_guide, and bom_tool.
         self.assertEqual(
-            rfq.open_rfq_page('request_quote'),
-            {'page': 'request_quote', 'url': rfq.URL, 'opened': False, 'already_open': True},
+            rfq.open_page('request_quote'),
+            {'what': 'request_quote', 'url': rfq.URL, 'opened': False, 'already_open': True},
         )
         guide_tab = dict(type='page', url=rfq.ORDER_GUIDE_URL + '?searchTxt=C123', id='og', webSocketDebuggerUrl='og-ws')
         self.targets.return_value = [guide_tab]
         self.assertEqual(
-            rfq.open_rfq_page('order_guide'),
-            {'page': 'order_guide', 'url': rfq.ORDER_GUIDE_URL, 'opened': False, 'already_open': True},
+            rfq.open_page('order_guide'),
+            {'what': 'order_guide', 'url': rfq.ORDER_GUIDE_URL, 'opened': False, 'already_open': True},
         )
-        self.Cdp.assert_not_called()
+        bom_tab = dict(type='page', url='https://jlcpcb.com/parts/bom-tool-res/?fileAccessId=b1', id='bt', webSocketDebuggerUrl='bt-ws')
+        self.targets.return_value = [bom_tab]
+        self.assertEqual(
+            rfq.open_page('bom_tool'),
+            {'what': 'bom_tool', 'url': rfq.BOM_TOOL_URL, 'opened': False, 'already_open': True},
+        )
+        self.app_Cdp.assert_not_called()
 
         # Opens via user-center tab using window.open with userGesture=True and waits for SPA readiness.
         uc_tab = dict(type='page', url='https://jlcpcb.com/user-center/orders', id='uc', webSocketDebuggerUrl='uc-ws')
@@ -381,17 +389,13 @@ class TestRfq(unittest.TestCase):
         open_cdp.send.return_value = {'result': {'type': 'boolean', 'value': True}}
         ready_cdp = unittest.mock.MagicMock()
         ready_cdp.__enter__.return_value = ready_cdp
-        ready_cdp.evaluate.side_effect = [
-            {'error': 'Unsupported RFQ layout: expected one + Add Part and one Submit Quote'},
-            {'document': 1, 'rows': []},
-            {'document': 1, 'rows': [row()]},
-        ]
-        self.Cdp.side_effect = [open_cdp, ready_cdp]
+        ready_cdp.evaluate.side_effect = [False, False, True]
+        self.app_Cdp.side_effect = [open_cdp, ready_cdp]
         self.targets.side_effect = [[other_tab, uc_tab], [other_tab, uc_tab], [other_tab, uc_tab, self.tab]]
-        with patch.object(rfq.time, 'sleep'):
-            opened = rfq.open_rfq_page('request_quote')
-        self.assertEqual(opened, {'page': 'request_quote', 'url': rfq.URL, 'opened': True, 'already_open': False})
-        self.assertEqual(self.Cdp.call_args_list, [unittest.mock.call('uc-ws'), unittest.mock.call('fake')])
+        with patch.object(jlc_app.time, 'sleep'):
+            opened = rfq.open_page('request_quote')
+        self.assertEqual(opened, {'what': 'request_quote', 'url': rfq.URL, 'opened': True, 'already_open': False})
+        self.assertEqual(self.app_Cdp.call_args_list, [unittest.mock.call('uc-ws'), unittest.mock.call('fake')])
         open_cdp.send.assert_called_once_with(
             'Runtime.evaluate',
             {
@@ -407,32 +411,32 @@ class TestRfq(unittest.TestCase):
         og_ready_cdp = unittest.mock.MagicMock()
         og_ready_cdp.__enter__.return_value = og_ready_cdp
         og_ready_cdp.evaluate.side_effect = [False, True]
-        self.Cdp.side_effect = [open_cdp, og_ready_cdp]
+        self.app_Cdp.side_effect = [open_cdp, og_ready_cdp]
         self.targets.side_effect = [[uc_tab], [uc_tab, guide_tab]]
-        with patch.object(rfq.time, 'sleep'):
-            og_opened = rfq.open_rfq_page('order_guide')
-        self.assertEqual(og_opened, {'page': 'order_guide', 'url': rfq.ORDER_GUIDE_URL, 'opened': True, 'already_open': False})
+        with patch.object(jlc_app.time, 'sleep'):
+            og_opened = rfq.open_page('order_guide')
+        self.assertEqual(og_opened, {'what': 'order_guide', 'url': rfq.ORDER_GUIDE_URL, 'opened': True, 'already_open': False})
         self.assertEqual(og_ready_cdp.evaluate.call_count, 2)
 
         # Tab appears but SPA never finishes rendering -> clear rendering timeout error.
         stuck_cdp = unittest.mock.MagicMock()
         stuck_cdp.__enter__.return_value = stuck_cdp
-        stuck_cdp.evaluate.return_value = {'error': 'Unsupported RFQ layout'}
-        self.Cdp.side_effect = [open_cdp, stuck_cdp]
+        stuck_cdp.evaluate.return_value = False
+        self.app_Cdp.side_effect = [open_cdp, stuck_cdp]
         self.targets.side_effect = [[uc_tab], [uc_tab, self.tab]]
-        with patch.object(rfq.time, 'monotonic', side_effect=[0.0, 1.0, 2.0, 3.0, 13.0, 13.0]), \
-                patch.object(rfq.time, 'sleep'):
+        with patch.object(jlc_app.time, 'monotonic', side_effect=[0.0, 1.0, 2.0, 3.0, 13.0, 13.0]), \
+                patch.object(jlc_app.time, 'sleep'):
             with self.assertRaisesRegex(JlcError, 'did not finish rendering'):
-                rfq.open_rfq_page('request_quote')
+                rfq.open_page('request_quote')
 
         # Tab never appears -> clear manual-open instruction.
-        self.Cdp.side_effect = None
-        self.Cdp.return_value = open_cdp
+        self.app_Cdp.side_effect = None
+        self.app_Cdp.return_value = open_cdp
         self.targets.side_effect = None
         self.targets.return_value = [uc_tab]
-        with patch.object(rfq.time, 'monotonic', side_effect=[0.0, 1.0, 13.0]), patch.object(rfq.time, 'sleep'):
+        with patch.object(jlc_app.time, 'monotonic', side_effect=[0.0, 1.0, 13.0]), patch.object(jlc_app.time, 'sleep'):
             with self.assertRaisesRegex(JlcError, 'manually'):
-                rfq.open_rfq_page('request_quote')
+                rfq.open_page('request_quote')
 
     def test_expanded_selector_resolves_unique_exact_match(self):
         self.cdp.lookup = 'expanded'
@@ -478,29 +482,22 @@ class TestRfq(unittest.TestCase):
 
         tools = {tool.name: tool for tool in asyncio.run(server.list_tools()) if tool.name.startswith('jlc_rfq_')}
         self.assertEqual(set(tools), {
-            'jlc_rfq_open',
             'jlc_rfq_order_guide',
-            'jlc_rfq_stock',
             'jlc_rfq_read',
             'jlc_rfq_preview',
             'jlc_rfq_apply_draft',
             'jlc_rfq_history',
         })
         annotations = {name: tool.model_dump(by_alias=True)['annotations'] for name, tool in tools.items()}
-        for name in ('jlc_rfq_order_guide', 'jlc_rfq_stock', 'jlc_rfq_read', 'jlc_rfq_preview', 'jlc_rfq_history'):
+        for name in ('jlc_rfq_order_guide', 'jlc_rfq_read', 'jlc_rfq_preview', 'jlc_rfq_history'):
             self.assertIs(annotations[name]['readOnlyHint'], True)
             self.assertIs(annotations[name]['openWorldHint'], True)
-        self.assertEqual(set(tools['jlc_rfq_open'].model_dump(by_alias=True)['inputSchema']['required']),
-                         {'page'})
         self.assertEqual(set(tools['jlc_rfq_order_guide'].model_dump(by_alias=True)['inputSchema']['required']),
                          {'items'})
-        self.assertEqual(set(tools['jlc_rfq_stock'].model_dump(by_alias=True)['inputSchema']['required']),
-                         {'codes'})
         self.assertEqual(set(tools['jlc_rfq_preview'].model_dump(by_alias=True)['inputSchema'].get('required', [])),
                          set())
         self.assertEqual(set(tools['jlc_rfq_apply_draft'].model_dump(by_alias=True)['inputSchema'].get('required', [])),
                          set())
-        for name in ('jlc_rfq_open', 'jlc_rfq_apply_draft'):
-            self.assertIs(annotations[name]['readOnlyHint'], False)
-            self.assertIs(annotations[name]['destructiveHint'], False)
-            self.assertIs(annotations[name]['openWorldHint'], True)
+        self.assertIs(annotations['jlc_rfq_apply_draft']['readOnlyHint'], False)
+        self.assertIs(annotations['jlc_rfq_apply_draft']['destructiveHint'], False)
+        self.assertIs(annotations['jlc_rfq_apply_draft']['openWorldHint'], True)

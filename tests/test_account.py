@@ -3,9 +3,20 @@
 import datetime
 import unittest
 
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch, sentinel
 
-from jlc_agent.account import batch_summary, inventory, parts, rfq_history, smt_progress, when
+from jlc_agent import account
+from jlc_agent.account import (
+    batch_summary,
+    inventory,
+    parts,
+    query_inventory,
+    read_stock,
+    read_stock_batch,
+    rfq_history,
+    smt_progress,
+    when,
+)
 from jlc_agent.app import JlcError
 
 
@@ -87,28 +98,35 @@ class PartsTest(unittest.TestCase):
             with self.subTest(data=data), self.assertRaisesRegex(JlcError, r"^Invalid parts catalogue "):
                 parts(FakeSession(data), "OPN")
         self.assertEqual(parts(FakeSession({"componentPageInfo": {"total": 0, "list": []}}), "OPN"),
-                         {"total": 0, "parts": []})
+                         {"total": 0, "page": 1, "page_size": 10, "total_pages": 0, "parts": []})
         self.assertEqual(parts(FakeSession({"componentPageInfo": {"total": 0, "list": None}}), "OPN"),
-                         {"total": 0, "parts": []})
+                         {"total": 0, "page": 1, "page_size": 10, "total_pages": 0, "parts": []})
 
-    def test_default_and_explicit_page_keep_legacy_shape(self):
+    def test_default_and_explicit_page_return_unified_pagination(self):
         jlc = Mock()
         jlc.api.return_value = {"componentPageInfo": {"total": 2, "list": [
             {"componentCode": "C2", "componentModelEn": "OPN"}]}}
         first = parts(jlc, "OPN", 1)
         second = parts(jlc, "OPN", 1, page=2)
-        self.assertEqual(first, second)
-        self.assertEqual(set(second), {"total", "parts"})
-        self.assertEqual((second["total"], second["parts"][0]["code"]), (2, "C2"))
+        self.assertEqual(set(second), {"total", "page", "page_size", "total_pages", "parts"})
+        self.assertEqual((first["total"], first["page"], first["page_size"], first["total_pages"]), (2, 1, 1, 2))
+        self.assertEqual((second["total"], second["page"], second["page_size"], second["total_pages"]), (2, 2, 1, 2))
+        self.assertEqual(second["parts"][0]["code"], "C2")
         for number, call in enumerate(jlc.api.call_args_list, 1):
             self.assertEqual(call.args[2], {"keyword": "OPN", "currentPage": number,
                                             "pageSize": 1, "searchSource": "search"})
 
     def test_invalid_page_fails_before_request(self):
         jlc = Mock()
-        for page in (0, -1, True, 1.0, "2", None):
-            with self.subTest(page=page), self.assertRaises(ValueError):
-                parts(jlc, "OPN", page=page)
+        for kwargs in (
+            {"keyword": ""}, {"keyword": "   "}, {"keyword": 123},
+            {"keyword": "OPN", "limit": 0}, {"keyword": "OPN", "limit": 101}, {"keyword": "OPN", "limit": True},
+            {"keyword": "OPN", "page": 0}, {"keyword": "OPN", "page": -1},
+            {"keyword": "OPN", "page": True}, {"keyword": "OPN", "page": 1.0},
+            {"keyword": "OPN", "page": "2"}, {"keyword": "OPN", "page": None},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(JlcError):
+                parts(jlc, **kwargs)
         jlc.api.assert_not_called()
 
     def test_parts_extracts_price_tiers_moq_reel_and_attributes(self):
@@ -145,7 +163,7 @@ class PartsTest(unittest.TestCase):
         result = parts(FakeSession(data), "10k")
         self.assertEqual(result["total"], 2)
         first, second = result["parts"]
-        self.assertEqual(first["min_purchase"], 20)
+        self.assertEqual(first["min_order"], 20)
         self.assertEqual(first["reel_qty"], 10000)
         self.assertEqual(first["unit_price"], 0.0012)
         self.assertEqual(first["price_tiers"], [
@@ -153,7 +171,7 @@ class PartsTest(unittest.TestCase):
             {"min_qty": 100, "max_qty": -1, "price": 0.0008},
         ])
         self.assertEqual(first["attributes"], {"Resistance": "10kΩ", "Tolerance": "±1%"})
-        self.assertIsNone(second["min_purchase"])
+        self.assertIsNone(second["min_order"])
         self.assertIsNone(second["reel_qty"])
         self.assertEqual(second["price_tiers"], [])
         self.assertEqual(second["attributes"], {})
@@ -164,7 +182,10 @@ class RfqHistoryTest(unittest.TestCase):
         jlc = Mock()
         jlc.api.return_value = {"total": 3, "list": [{"purchaseOrderNo": "PO1"}]}
         out = rfq_history(jlc, limit=15, page=2, search="C123")
-        self.assertEqual(out, {"total": 3, "page": 2, "page_size": 15, "quotes": [{"purchaseOrderNo": "PO1"}]})
+        self.assertEqual(
+            out,
+            {"total": 3, "page": 2, "page_size": 15, "total_pages": 1, "quotes": [{"purchaseOrderNo": "PO1"}]},
+        )
         jlc.api.assert_called_once_with(
             "GET",
             "/overseas-smt-component-order-platform/v1/overseasSmtComponentOrder/purchaseOrder/selectHistoryPurchaseOrder",
@@ -176,7 +197,7 @@ class RfqHistoryTest(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertEqual(
                     rfq_history(FakeSession(payload)),
-                    {"total": 0, "page": 1, "page_size": 20, "quotes": []},
+                    {"total": 0, "page": 1, "page_size": 20, "total_pages": 0, "quotes": []},
                 )
 
     def test_history_validates_inputs_before_request(self):
@@ -189,6 +210,160 @@ class RfqHistoryTest(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(JlcError):
                 rfq_history(jlc, **kwargs)
         jlc.api.assert_not_called()
+
+
+class ReadStockTests(unittest.TestCase):
+    def setUp(self):
+        inv = patch("jlc_agent.account.inventory")
+        self.inventory = inv.start()
+        self.addCleanup(inv.stop)
+
+    def assert_stock(self, status, private=None, overseas=None, post=None, code="C42"):
+        self.assertEqual(read_stock(sentinel.session, code), {
+            "code": code,
+            "status": status,
+            "privateStockCount": private,
+            "overseasStockCount": overseas,
+            "postStockCount": post,
+        })
+
+    def test_preserves_pool_zeroes_without_leaking_metadata(self):
+        self.inventory.return_value = [{
+            "code": "C42", "model": "account metadata", "in_stock": 200,
+            "row": {"privateStockCount": 0, "overseasStockCount": 53,
+                    "postStockCount": 0, "customerId": "secret"},
+        }]
+        self.assert_stock("observed", 0, 53, 0)
+        self.inventory.assert_called_once_with(sentinel.session, search="C42")
+
+    def test_missing_and_non_exact_matches(self):
+        self.inventory.return_value = []
+        self.assert_stock("missing")
+        self.inventory.return_value = [
+            {"code": code, "row": {"privateStockCount": 100}}
+            for code in ("C420", "C042", "c42", "C42 ", "XC42")
+        ]
+        self.assert_stock("missing")
+        self.inventory.return_value.append({"code": "C42", "row": {"privateStockCount": 4}})
+        self.assert_stock("observed", private=4)
+
+    def test_duplicate_exact_rows_are_ambiguous_even_if_identical(self):
+        self.inventory.return_value = [{"code": "C42", "row": {"privateStockCount": 0}}] * 2
+        self.assert_stock("ambiguous")
+
+    def test_observed_allows_null_and_absent_individual_pools(self):
+        self.inventory.return_value = [{
+            "code": "C42", "row": {"privateStockCount": None, "overseasStockCount": 53},
+        }]
+        self.assert_stock("observed", overseas=53)
+        self.inventory.return_value = [{"code": "C42", "row": {"privateStockCount": None}}]
+        self.assert_stock("observed")
+
+    def test_raw_row_missing_or_invalid(self):
+        for raw in ({}, {"row": None}, {"row": [0, 53, 0]}, {"row": {"stockNumber": 53}}):
+            with self.subTest(raw=raw):
+                self.inventory.return_value = [{"code": "C42", "in_stock": 53, **raw}]
+                self.assert_stock("invalid")
+
+    def test_malformed_count_invalidates_whole_observation(self):
+        for count in (-1, 3.0, 2.5, True, False, "53", "-1", "", {}, []):
+            with self.subTest(count=count):
+                self.inventory.return_value = [{
+                    "code": "C42", "row": {"privateStockCount": 0, "postStockCount": count},
+                }]
+                self.assert_stock("invalid")
+
+    def test_invalid_code_does_not_query_inventory(self):
+        for code in ("", "C", "c42", "C42\n", "C٤٢", "C" + "1" * 52):
+            with self.subTest(code=code):
+                self.assert_stock("invalid", code=code)
+        self.inventory.assert_not_called()
+
+
+class ReadStockBatchTests(unittest.TestCase):
+    def _make_session(self, customer_values):
+        values = iter(customer_values)
+        session = MagicMock()
+        session.target = {"id": "tab-1", "webSocketDebuggerUrl": "ws://fake"}
+        session.cdp = MagicMock()
+        session.cdp.send.side_effect = lambda method, params: {
+            "cookies": [{"name": "jlc_session_customer_code", "value": next(values)}],
+        }
+        session.__enter__.return_value = session
+        return session
+
+    def test_batch_preserves_pools_and_account_fingerprint(self):
+        session = self._make_session(["acct-1"] * 3)
+        rows_by_code = {
+            "C10": [{"code": "C10", "row": {"privateStockCount": 0, "overseasStockCount": 5, "postStockCount": None}}],
+            "C20": [],
+        }
+        with patch.object(account, "Session", return_value=session) as session_cls, \
+                patch("jlc_agent.account.inventory", side_effect=lambda s, search="": rows_by_code[search]):
+            result = read_stock_batch(["C10", "C20"])
+        session_cls.assert_called_once()
+        self.assertEqual(set(result), {"account_fingerprint", "observed_at_utc", "stock"})
+        self.assertRegex(result["account_fingerprint"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("acct-1", repr(result))
+        self.assertRegex(result["observed_at_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual(result["stock"], {
+            "C10": {"code": "C10", "status": "observed", "privateStockCount": 0,
+                    "overseasStockCount": 5, "postStockCount": None},
+            "C20": {"code": "C20", "status": "missing", "privateStockCount": None,
+                    "overseasStockCount": None, "postStockCount": None},
+        })
+        self.assertEqual(session.cdp.send.call_count, 3)
+
+    def test_batch_allows_up_to_twenty_codes(self):
+        codes = [f"C{i}" for i in range(1, 21)]
+        session = self._make_session(["acct-1"] * 21)
+        with patch.object(account, "Session", return_value=session) as session_cls, \
+                patch("jlc_agent.account.inventory", return_value=[]):
+            result = read_stock_batch(codes)
+        session_cls.assert_called_once()
+        self.assertEqual(list(result["stock"]), codes)
+
+    def test_account_change_mid_batch_raises(self):
+        session = self._make_session(["acct-1", "acct-1", "acct-2"])
+        with patch.object(account, "Session", return_value=session), \
+                patch("jlc_agent.account.inventory", return_value=[]):
+            with self.assertRaisesRegex(JlcError, "account changed"):
+                read_stock_batch(["C10", "C20"])
+
+    def test_validation_rejects_before_session(self):
+        bad_inputs = [
+            [],
+            "C10",
+            [f"C{i}" for i in range(1, 22)],
+            ["C10", "C10"],
+            ["c10"],
+            ["C10 "],
+            [""],
+            [123],
+            ["C" + "1" * 52],
+        ]
+        with patch.object(account, "Session") as session_cls:
+            for bad in bad_inputs:
+                with self.subTest(bad=bad), self.assertRaises(JlcError):
+                    read_stock_batch(bad)  # type: ignore[arg-type]
+            for kwargs in ({"search": 123}, {"limit": 0}, {"limit": 201}, {"limit": True}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(JlcError):
+                    query_inventory(**kwargs)
+        session_cls.assert_not_called()
+
+    def test_query_inventory_dispatches_search_and_codes(self):
+        session = MagicMock()
+        session.__enter__.return_value = session
+        with patch.object(account, "Session", return_value=session), \
+                patch.object(account, "inventory", return_value=[{
+                    "code": "C1", "model": "R", "in_stock": 10,
+                    "private_stock": 10, "overseas_stock": 0, "post_stock": 0, "row": {"secret": 1},
+                }]):
+            rows = query_inventory(search="R", limit=5)
+        self.assertEqual(rows, [{
+            "code": "C1", "model": "R", "in_stock": 10,
+            "private_stock": 10, "overseas_stock": 0, "post_stock": 0,
+        }])
 
 
 if __name__ == "__main__":

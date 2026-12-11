@@ -9,11 +9,16 @@ import time
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 
-from .app import Cdp, JlcError, SITE, devtools_up, targets
+from .app import Cdp, JlcError, SITE, devtools_up, find_tabs, open_tab
 
 URL = SITE + "/parts/request-quote"
 ORDER_GUIDE_URL = SITE + "/parts/componentSearch"
-RFQ_PAGES = {"order_guide": ORDER_GUIDE_URL, "request_quote": URL}
+BOM_TOOL_URL = SITE + "/parts/bom-tool"
+PAGE_SHORTCUTS = {
+    "order_guide": ORDER_GUIDE_URL,
+    "request_quote": URL,
+    "bom_tool": BOM_TOOL_URL,
+}
 CODE = re.compile(r"C[0-9]{1,51}")
 _PRICE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]{1,6})?")
 FIELDS = ("code", "mpn", "quantity", "target_price", "lead_days")
@@ -149,10 +154,7 @@ def _digest(data: dict) -> str:
 def _target() -> dict:
     if not devtools_up():
         raise JlcError("JLCONE is not running with the DevTools port; open the RFQ page manually.")
-    try:
-        matches = [t for t in targets() if t.get("type") in ("page", "webview") and t.get("url") == URL]
-    except OSError:
-        raise JlcError("Could not list JLCONE tabs.") from None
+    matches = find_tabs(lambda t: t.get("url") == URL, strict=True)
     if len(matches) != 1:
         raise JlcError(f"Expected exactly one open JLCONE tab at {URL}; found {len(matches)}.")
     if not matches[0].get("id") or not matches[0].get("webSocketDebuggerUrl"):
@@ -570,101 +572,36 @@ def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: l
             return report
 
 
-def _matches_rfq_page(page: str, target_url: str) -> bool:
-    if page == "request_quote":
-        return target_url == URL
-    if page == "order_guide":
-        return target_url == ORDER_GUIDE_URL or target_url.startswith(ORDER_GUIDE_URL + "?")
-    return False
-
-
-def _wait_page_ready(page: str, deadline: float) -> tuple[bool, bool]:
-    """Poll targets() until a matching tab appears and its SPA finishes mounting."""
-    found_tab = False
-    while time.monotonic() < deadline:
-        try:
-            now = targets()
-        except OSError:
-            now = []
-        matched = next(
-            (t for t in now
-             if t.get("type") in ("page", "webview")
-             and _matches_rfq_page(page, t.get("url", ""))
-             and t.get("id") and t.get("webSocketDebuggerUrl")),
-            None,
+def _ready_spec(what: str, url: str) -> tuple:
+    if what == "request_quote" or url == URL:
+        ready_js = (
+            f"(() => {{ const r = {FORM}(...{json.dumps([URL, 'read', None, None, None])}); "
+            f"return Boolean(r && !r.error && Array.isArray(r.rows) && r.rows.length >= 1); }})()"
         )
-        if matched is not None:
-            found_tab = True
-            try:
-                with Cdp(matched["webSocketDebuggerUrl"]) as tab_cdp:
-                    while time.monotonic() < deadline:
-                        timeout = min(4.0, max(1.0, deadline - time.monotonic()))
-                        if page == "request_quote":
-                            res = tab_cdp.evaluate(
-                                f"{FORM}(...{json.dumps([URL, 'read', None, None, None])})",
-                                timeout=timeout,
-                            )
-                            if isinstance(res, dict) and "error" not in res and isinstance(res.get("rows"), list) and len(res["rows"]) >= 1:
-                                return True, True
-                        else:
-                            ready = tab_cdp.evaluate(
-                                f"document.readyState === 'complete' && "
-                                f"(location.href === {json.dumps(ORDER_GUIDE_URL)} || "
-                                f"location.href.startsWith({json.dumps(ORDER_GUIDE_URL + '?')}))",
-                                timeout=timeout,
-                            )
-                            if ready is True:
-                                return True, True
-                        time.sleep(0.25)
-            except Exception:
-                pass  # tab may be mid-navigation or websocket recycled; retry from targets()
-        time.sleep(0.25)
-    return found_tab, False
-
-
-def open_rfq_page(page: str) -> dict:
-    """Open the JLC Order Guide or Parts Request Quote page in JLCONE if not already open."""
-    if not isinstance(page, str) or page not in RFQ_PAGES:
-        raise JlcError("page must be 'order_guide' or 'request_quote'.")
-    url = RFQ_PAGES[page]
-    if not devtools_up():
-        raise JlcError("JLCONE is not running with the DevTools port; start JLCONE first.")
-    try:
-        current = targets()
-    except OSError:
-        raise JlcError("Could not list JLCONE tabs.") from None
-    if any(
-        t.get("type") in ("page", "webview")
-        and _matches_rfq_page(page, t.get("url", ""))
-        and t.get("id") and t.get("webSocketDebuggerUrl")
-        for t in current
-    ):
-        return {"page": page, "url": url, "opened": False, "already_open": True}
-    site_tabs = [
-        t for t in current
-        if t.get("type") in ("page", "webview")
-        and t.get("url", "").startswith(SITE + "/")
-        and t.get("webSocketDebuggerUrl")
-    ]
-    if not site_tabs:
-        raise JlcError(f"No open jlcpcb.com tab in JLCONE; open {url} manually in JLCONE.")
-    host = next((t for t in site_tabs if "/user-center" in t.get("url", "")), site_tabs[0])
-    with Cdp(host["webSocketDebuggerUrl"]) as cdp:
-        result = cdp.send(
-            "Runtime.evaluate",
-            {
-                "expression": f"Boolean(window.open({json.dumps(url)}, '_blank'))",
-                "userGesture": True,
-                "returnByValue": True,
-            },
-            timeout=10,
+        return (lambda u: u == URL), ready_js
+    if what == "order_guide" or url == ORDER_GUIDE_URL:
+        ready_js = (
+            f"document.readyState === 'complete' && "
+            f"(location.href === {json.dumps(ORDER_GUIDE_URL)} || "
+            f"location.href.startsWith({json.dumps(ORDER_GUIDE_URL + '?')}))"
         )
-        if "exceptionDetails" in result:
-            raise JlcError(f"Could not open {url} from JLCONE; please open {url} manually.")
-    found_tab, ready = _wait_page_ready(page, time.monotonic() + 12.0)
-    if ready:
-        return {"page": page, "url": url, "opened": True, "already_open": False}
-    if found_tab:
-        raise JlcError(f"JLCONE opened {url} but the page did not finish rendering within 12 seconds; "
-                       f"check {url} manually in JLCONE.")
-    raise JlcError(f"JLCONE did not open a tab at {url} within 12 seconds; please open {url} manually in JLCONE.")
+        return (lambda u: u == ORDER_GUIDE_URL or u.startswith(ORDER_GUIDE_URL + "?")), ready_js
+    if what == "bom_tool" or url == BOM_TOOL_URL:
+        return (lambda u: "/parts/bom-tool" in u), "document.readyState === 'complete'"
+    return (lambda u: u == url), "document.readyState === 'complete'"
+
+
+def open_page(what: str, *, wait_ready: bool = True) -> dict:
+    """Open a named shortcut ('order_guide', 'request_quote', 'bom_tool'), batch W..., or jlcpcb.com URL."""
+    if not isinstance(what, str) or not what.strip():
+        raise JlcError("what must be a shortcut ('order_guide', 'request_quote', 'bom_tool'), batch number, or URL.")
+    cleaned = what.strip()
+    if cleaned in PAGE_SHORTCUTS:
+        url = PAGE_SHORTCUTS[cleaned]
+    elif cleaned.startswith(("http://", "https://")):
+        url = cleaned
+    else:
+        url = f"{SITE}/user-center/orderDetails?batchNum={cleaned}"
+    match_url, ready_js = _ready_spec(cleaned, url)
+    result = open_tab(url, wait_ready=wait_ready, match_url=match_url, ready_js=ready_js)
+    return {"what": cleaned, **result}

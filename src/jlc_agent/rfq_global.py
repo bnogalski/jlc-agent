@@ -4,8 +4,8 @@ from __future__ import annotations
 import urllib.parse
 from typing import Any
 
-from .account import when
-from .app import Cdp, JlcError, Session, devtools_up, targets
+from .account import total_pages, when
+from .app import Cdp, JlcError, Session, find_tabs
 from .rfq import CODE
 
 _PROVIDERS_PATH = "/overseas-smt-component-order-platform/v1/overseasSmtComponentOrder/componentSearch/selectShopProviders"
@@ -16,7 +16,7 @@ _BOM_UPDATE_MATCH_PATH = "/overseas-core-platform/bomMatchRecordController/updat
 
 _NO_BOM_ID_ERROR = (
     "No BOM Tool tab is open and no bom_id was provided; "
-    "open a BOM Tool result page or pass bom_id from jlc_bom_files."
+    "open a BOM Tool result page or pass bom_id from jlc_bom_tool_read(list_files=True)."
 )
 
 
@@ -33,15 +33,7 @@ def _bom_file_access_id(url: str) -> str | None:
 
 def active_bom_id() -> str | None:
     """Return fileAccessId from an open JLCONE BOM Tool result tab, or None."""
-    if not devtools_up():
-        return None
-    try:
-        current = targets()
-    except OSError:
-        return None
-    for target in current:
-        if target.get("type") not in ("page", "webview"):
-            continue
+    for target in find_tabs():
         bom_id = _bom_file_access_id(target.get("url") or "")
         if bom_id:
             return bom_id
@@ -49,18 +41,8 @@ def active_bom_id() -> str | None:
 
 
 def _bom_tab(bom_id: str) -> dict | None:
-    if not devtools_up():
-        return None
-    try:
-        current = targets()
-    except OSError:
-        return None
-    for target in current:
-        if target.get("type") not in ("page", "webview"):
-            continue
-        if _bom_file_access_id(target.get("url") or "") == bom_id and target.get("webSocketDebuggerUrl"):
-            return target
-    return None
+    tabs = find_tabs(lambda t: _bom_file_access_id(t.get("url") or "") == bom_id, require_ws=True)
+    return tabs[0] if tabs else None
 
 
 def _refresh_bom_ui(bom_id: str) -> bool:
@@ -79,9 +61,14 @@ def _refresh_bom_ui(bom_id: str) -> bool:
         return False
 
 
-def _validate_search_global(keyword: str, providers_list: list[str] | None, limit: int, page: int) -> tuple[str, list[str] | None]:
-    if not isinstance(keyword, str) or not keyword.strip():
-        raise JlcError("keyword must be a nonblank string.")
+def _validate_search_global(
+    keyword: str,
+    providers_list: list[str] | None,
+    limit: int,
+    page: int,
+) -> tuple[str, list[str] | None]:
+    if not isinstance(keyword, str):
+        raise JlcError("keyword must be a string.")
     if type(limit) is not int or not 1 <= limit <= 50:
         raise JlcError("limit must be an integer from 1 to 50.")
     if type(page) is not int or page < 1:
@@ -102,13 +89,23 @@ def _validate_bom_files(limit: int, page: int) -> None:
         raise JlcError("page must be a positive integer.")
 
 
-def _validate_bom_read(bom_id: str | None, boards: int, only_unmatched: bool) -> str | None:
+def _validate_bom_read(
+    bom_id: str | None,
+    boards: int,
+    only_unmatched: bool,
+    list_files: bool,
+    limit: int,
+    page: int,
+) -> str | None:
     if bom_id is not None and not isinstance(bom_id, str):
         raise JlcError("bom_id must be a string.")
     if type(boards) is not int or not 1 <= boards <= 100000:
         raise JlcError("boards must be an integer from 1 to 100000.")
     if type(only_unmatched) is not bool:
         raise JlcError("only_unmatched must be a boolean.")
+    if type(list_files) is not bool:
+        raise JlcError("list_files must be a boolean.")
+    _validate_bom_files(limit, page)
     return bom_id.strip() or None if bom_id is not None else None
 
 
@@ -185,22 +182,31 @@ def providers(jlc: Session) -> list[dict]:
 
 
 def search_global(
-    jlc: Session,
-    keyword: str,
+    jlc: Session | None,
+    keyword: str = "",
     *,
     providers_list: list[str] | None = None,
     limit: int = 10,
     page: int = 1,
 ) -> dict:
-    """Search JLCPCB Global Sourcing across selected or all providers."""
+    """Search JLCPCB Global Sourcing across selected or all providers, or list providers when keyword is empty."""
     cleaned_keyword, cleaned_providers = _validate_search_global(keyword, providers_list, limit, page)
+    if jlc is None:
+        with Session() as live:
+            return search_global(live, cleaned_keyword, providers_list=cleaned_providers, limit=limit, page=page)
+    if not cleaned_keyword:
+        return {"providers": providers(jlc)}
+
     if cleaned_providers is None:
-        prov_ids = [p["id"] for p in providers(jlc)]
+        available = providers(jlc)
+        prov_ids = [p["id"] for p in available]
         if not prov_ids:
             raise JlcError("No Global Sourcing providers available.")
         prov_str = ",".join(prov_ids)
+        used_providers = available
     else:
         prov_str = ",".join(cleaned_providers)
+        used_providers = [{"id": p} for p in cleaned_providers]
 
     data = jlc.api(
         "POST",
@@ -254,22 +260,33 @@ def search_global(
             "offers": offers,
         })
 
+    total = int(data.get("totalRow") or 0)
+    current_page = int(data.get("currentPage") or page)
+    pages_val = int(data.get("totalPage") or 0) or total_pages(total, limit)
     return {
-        "total": int(data.get("totalRow") or 0),
-        "page": int(data.get("currentPage") or page),
-        "total_pages": int(data.get("totalPage") or 0),
+        "total": total,
+        "page": current_page,
+        "page_size": limit,
+        "total_pages": pages_val,
+        "providers": used_providers,
         "parts": parts,
     }
 
 
-def bom_files(jlc: Session, limit: int = 20, page: int = 1) -> dict:
+def bom_files(jlc: Session | None, limit: int = 20, page: int = 1) -> dict:
     """List uploaded BOM Tool files and report any currently open BOM Tool tab."""
     _validate_bom_files(limit, page)
+    if jlc is None:
+        with Session() as live:
+            return bom_files(live, limit=limit, page=page)
     data = jlc.api("GET", _BOM_FILES_PATH, query={"pageNum": page, "pageSize": limit}) or {}
+    total = int(data.get("total") or 0)
     return {
         "active_bom_id": active_bom_id(),
-        "total": int(data.get("total") or 0),
+        "total": total,
         "page": page,
+        "page_size": limit,
+        "total_pages": total_pages(total, limit),
         "files": [
             {
                 "bom_id": r.get("bomMatchFileRecordAccessId"),
@@ -285,17 +302,33 @@ def bom_files(jlc: Session, limit: int = 20, page: int = 1) -> dict:
 
 
 def bom_read(
-    jlc: Session,
+    jlc: Session | None,
     bom_id: str | None = None,
     *,
     boards: int = 5,
     only_unmatched: bool = False,
+    list_files: bool = False,
+    limit: int = 20,
+    page: int = 1,
 ) -> dict:
-    """Read BOM Tool match results for `bom_id` or the currently open BOM Tool tab."""
-    cleaned_id = _validate_bom_read(bom_id, boards, only_unmatched)
+    """Read BOM Tool match results for `bom_id` (or open tab), or list uploaded BOM files."""
+    cleaned_id = _validate_bom_read(bom_id, boards, only_unmatched, list_files, limit, page)
+    if jlc is None:
+        with Session() as live:
+            return bom_read(
+                live,
+                cleaned_id,
+                boards=boards,
+                only_unmatched=only_unmatched,
+                list_files=list_files,
+                limit=limit,
+                page=page,
+            )
+    if list_files:
+        return bom_files(jlc, limit=limit, page=page)
     resolved_id = cleaned_id or active_bom_id()
     if not resolved_id:
-        raise JlcError(_NO_BOM_ID_ERROR)
+        return {"bom_id": None, **bom_files(jlc, limit=limit, page=page)}
 
     data = jlc.api(
         "POST",
@@ -400,7 +433,7 @@ def bom_read(
 
 
 def bom_match_part(
-    jlc: Session,
+    jlc: Session | None,
     *,
     bom_row_id: str,
     source: str,
@@ -431,6 +464,22 @@ def bom_match_part(
     resolved_id = cleaned["bom_id"] or active_bom_id()
     if not resolved_id:
         raise JlcError(_NO_BOM_ID_ERROR)
+    if jlc is None:
+        with Session() as live:
+            return bom_match_part(
+                live,
+                bom_row_id=bom_row_id,
+                source=source,
+                bom_id=resolved_id,
+                boards=boards,
+                code=code,
+                mpn=mpn,
+                maker=maker,
+                provider=provider,
+                provider_part=provider_part,
+                source_part_id=source_part_id,
+                description=description,
+            )
     row_id = cleaned["bom_row_id"]
 
     current = jlc.api(

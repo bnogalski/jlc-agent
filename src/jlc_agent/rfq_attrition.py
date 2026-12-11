@@ -7,7 +7,8 @@ import re
 import time
 from urllib.parse import urlencode, urlsplit
 
-from .app import Cdp, JlcError, devtools_up, targets
+from . import app
+from .app import Cdp, JlcError, find_tabs
 from .rfq import CODE
 
 URL = 'https://jlcpcb.com/parts/componentSearch'
@@ -119,8 +120,7 @@ def _public_search(url):
 
 
 def _tab():
-    matches = [t for t in targets() if t.get('type') in ('page', 'webview')
-               and _public_search(t.get('url', ''))]
+    matches = find_tabs(lambda t: _public_search(t.get('url', '')), strict=True)
     if len(matches) != 1 or not all(matches[0].get(key) for key in ('id', 'webSocketDebuggerUrl')):
         raise JlcError(f'Open exactly one dedicated {URL} tab in JLCONE before reading Order Guide.')
     return matches[0]
@@ -245,7 +245,7 @@ class _Collector:
 @contextmanager
 def order_guide():
     """Attach to one existing dedicated public search tab; disconnect without closing it."""
-    if not devtools_up():
+    if not app.devtools_up():
         raise JlcError('Order Guide requires an already-running JLCONE DevTools session.')
     tab = _tab()
     with Cdp(tab['webSocketDebuggerUrl']) as cdp:

@@ -126,7 +126,9 @@ def _parser() -> argparse.ArgumentParser:
     tracer.add_argument("--seconds", type=float, default=30)
     tracer.add_argument("--match", help="only tabs whose URL contains this")
     tracer.add_argument("--open", dest="open_url", help="open this jlcpcb.com URL in JLCONE and trace it")
-    add("mcp", "run the MCP server over stdio")
+    mcp_cmd = add("mcp", "run the MCP server over stdio")
+    mcp_cmd.add_argument("--profile", choices=["full", "rfq"], default=None,
+                         help="MCP tool profile: 'full' (default) or 'rfq' (focused RFQ/Global Sourcing/BOM Tool)")
     return parser
 
 
@@ -177,9 +179,9 @@ def main(argv: list[str] | None = None) -> int:
             from .watch import set_alerts
             print("\n".join(set_alerts(args.state == "on")))
         elif args.command == "open":
-            url = args.what if args.what.startswith("http") else f"{SITE}/user-center/orderDetails?batchNum={args.what}"
-            open_tab(url)
-            print(f"opened in JLCONE: {url}")
+            from . import rfq
+            opened = rfq.open_page(args.what, wait_ready=False)
+            print(f"opened in JLCONE: {opened['url']}")
         elif args.command == "quote":
             from .quote import prepare, summary
             report = prepare(args.spec.resolve(), log=lambda line: print(line, flush=True))
@@ -219,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{len(result['calls'])} calls, full record in {result['file']}")
         elif args.command == "mcp":
             from .mcp_server import main as serve
-            serve()
+            serve(argv=[], profile=args.profile)
         else:
             with Session() as jlc:
                 if args.command in READERS:

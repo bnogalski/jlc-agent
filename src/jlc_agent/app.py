@@ -26,7 +26,7 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from websockets.sync.client import connect
 
@@ -236,9 +236,63 @@ def targets() -> list[dict]:
         return json.load(response)
 
 
-def open_tab(url: str) -> None:
-    """Show `url` in JLCONE through the app's own jlcone:// link handler, starting JLCONE (with the
-    port) first if it is closed."""
+def find_tabs(
+    predicate: Callable[[dict], bool] | None = None,
+    *,
+    require_ws: bool = False,
+    strict: bool = False,
+) -> list[dict]:
+    """Return open JLCONE page/webview tabs matching `predicate`."""
+    if not devtools_up():
+        if strict:
+            raise JlcError("JLCONE is not running with the DevTools port; run `jlc-agent start`.")
+        return []
+    try:
+        current = targets()
+    except OSError:
+        if strict:
+            raise JlcError("Could not list JLCONE tabs.") from None
+        return []
+    found = []
+    for target in current:
+        if target.get("type") not in ("page", "webview"):
+            continue
+        if require_ws and not target.get("webSocketDebuggerUrl"):
+            continue
+        if predicate is not None and not predicate(target):
+            continue
+        found.append(target)
+    return found
+
+
+def _wait_tab_ready(
+    match_url: Callable[[str], bool],
+    ready_js: str | None,
+    deadline: float,
+) -> tuple[bool, bool]:
+    found_tab = False
+    check_expr = ready_js or "document.readyState === 'complete'"
+    while time.monotonic() < deadline:
+        matched = next(
+            (t for t in find_tabs(lambda t: match_url(t.get("url") or "") and bool(t.get("id")), require_ws=True)),
+            None,
+        )
+        if matched is not None:
+            found_tab = True
+            try:
+                with Cdp(matched["webSocketDebuggerUrl"]) as tab_cdp:
+                    while time.monotonic() < deadline:
+                        timeout = min(4.0, max(1.0, deadline - time.monotonic()))
+                        if tab_cdp.evaluate(check_expr, timeout=timeout) is True:
+                            return True, True
+                        time.sleep(0.25)
+            except Exception:
+                pass  # tab may be mid-navigation or websocket recycled; retry from targets()
+        time.sleep(0.25)
+    return found_tab, False
+
+
+def _open_via_launcher(url: str) -> None:
     if not app_running():
         start()
     link = "jlcone://open?url=" + urllib.parse.quote(url, safe="")
@@ -248,6 +302,62 @@ def open_tab(url: str) -> None:
         _launch([str(APP), link])
 
 
+def open_tab(
+    url: str,
+    *,
+    wait_ready: bool = False,
+    match_url: Callable[[str], bool] | None = None,
+    ready_js: str | None = None,
+    timeout: float = 12.0,
+) -> dict:
+    """Open `url` in JLCONE via CDP `window.open` when a jlcpcb.com tab is live, falling back to `jlcone://`.
+
+    Returns `{url, opened, already_open}`. When `wait_ready=True`, waits until a matching tab is open
+    and `ready_js` (or `document.readyState === 'complete'`) evaluates to true.
+    """
+    matcher = match_url or (lambda u: u == url)
+    if devtools_up():
+        current = find_tabs(strict=wait_ready)
+        if any(matcher(t.get("url") or "") and t.get("id") and t.get("webSocketDebuggerUrl") for t in current):
+            return {"url": url, "opened": False, "already_open": True}
+        site_tabs = [
+            t for t in current
+            if (t.get("url") or "").startswith(SITE + "/") and t.get("webSocketDebuggerUrl")
+        ]
+        if site_tabs:
+            host = next((t for t in site_tabs if "/user-center" in (t.get("url") or "")), site_tabs[0])
+            with Cdp(host["webSocketDebuggerUrl"]) as cdp:
+                result = cdp.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": f"Boolean(window.open({json.dumps(url)}, '_blank'))",
+                        "userGesture": True,
+                        "returnByValue": True,
+                    },
+                    timeout=10,
+                )
+                if "exceptionDetails" in result:
+                    raise JlcError(f"Could not open {url} from JLCONE; please open {url} manually.")
+        elif wait_ready:
+            raise JlcError(f"No open jlcpcb.com tab in JLCONE; open {url} manually in JLCONE.")
+        else:
+            _open_via_launcher(url)
+        if wait_ready:
+            found_tab, ready = _wait_tab_ready(matcher, ready_js, time.monotonic() + timeout)
+            if ready:
+                return {"url": url, "opened": True, "already_open": False}
+            if found_tab:
+                raise JlcError(f"JLCONE opened {url} but the page did not finish rendering within {int(timeout)} seconds; "
+                               f"check {url} manually in JLCONE.")
+            raise JlcError(f"JLCONE did not open a tab at {url} within {int(timeout)} seconds; please open {url} manually in JLCONE.")
+        return {"url": url, "opened": True, "already_open": False}
+
+    if wait_ready:
+        raise JlcError("JLCONE is not running with the DevTools port; run `jlc-agent start`.")
+    _open_via_launcher(url)
+    return {"url": url, "opened": True, "already_open": False}
+
+
 def site_target(wait: float = 20.0) -> dict:
     """The app's jlcpcb.com tab, opening one if there is none (a login page does not count)."""
     if not devtools_up():
@@ -255,13 +365,13 @@ def site_target(wait: float = 20.0) -> dict:
     opened = False
     deadline = time.monotonic() + wait
     while True:
-        for target in targets():
-            if target.get("type") in ("page", "webview") and target.get("url", "").startswith(SITE + "/"):
-                return target
+        found = find_tabs(lambda t: (t.get("url") or "").startswith(SITE + "/"))
+        if found:
+            return found[0]
         if time.monotonic() > deadline:
             raise JlcError("No jlcpcb.com tab in JLCONE. If it shows the login page, log in there first.")
         if not opened:
-            open_tab(SITE + "/user-center/orders")
+            _open_via_launcher(SITE + "/user-center/orders")
             opened = True
         time.sleep(1)
 
