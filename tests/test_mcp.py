@@ -39,12 +39,15 @@ class ToolsTest(unittest.TestCase):
     def test_only_reads_claim_to_be_read_only(self):
         read_only = {n for n in self.tools if self.hints(n).get("readOnlyHint")}
         for name in ("jlc_api_write", "jlc_message", "jlc_quote", "jlc_start", "jlc_open", "jlc_trace",
-                     "jlc_cpl_check", "jlc_preflight", "jlc_rfq_open", "jlc_rfq_apply_draft"):
+                     "jlc_cpl_check", "jlc_preflight", "jlc_rfq_open", "jlc_rfq_apply_draft",
+                     "jlc_bom_match_part"):
             self.assertNotIn(name, read_only)
         for name in ("jlc_orders", "jlc_order", "jlc_messages", "jlc_parts", "jlc_api", "jlc_endpoints",
-                     "jlc_rfq_order_guide", "jlc_rfq_stock", "jlc_rfq_read", "jlc_rfq_preview", "jlc_rfq_history"):
+                     "jlc_rfq_order_guide", "jlc_rfq_stock", "jlc_rfq_read", "jlc_rfq_preview", "jlc_rfq_history",
+                     "jlc_global_providers", "jlc_global_search", "jlc_bom_files", "jlc_bom_read"):
             self.assertIn(name, read_only)
         self.assertTrue(self.hints("jlc_api_write")["destructiveHint"])
+        self.assertFalse(self.hints("jlc_bom_match_part")["destructiveHint"])
 
     def test_refusals_come_before_any_connection_with_their_reason(self):
         # a ToolError is what the SDK passes to the client with its message intact
@@ -69,6 +72,13 @@ class RfqPrimitivesMcpTest(unittest.TestCase):
             {"id": 5, "method": "tools/call", "params": {"name": "jlc_rfq_stock", "arguments": {"codes": []}}},
             {"id": 6, "method": "tools/call", "params": {"name": "jlc_rfq_preview", "arguments": {"parts": []}}},
             {"id": 7, "method": "tools/call", "params": {"name": "jlc_rfq_history", "arguments": {"limit": 0}}},
+            {"id": 8, "method": "tools/call", "params": {"name": "jlc_global_search", "arguments": {"keyword": "  "}}},
+            {"id": 9, "method": "tools/call", "params": {"name": "jlc_bom_files", "arguments": {"limit": 0}}},
+            {"id": 10, "method": "tools/call", "params": {"name": "jlc_bom_read", "arguments": {"boards": 0}}},
+            {"id": 11, "method": "tools/call", "params": {
+                "name": "jlc_bom_match_part",
+                "arguments": {"bom_row_id": "r1", "source": "jlcpcb", "code": "bad", "mpn": "OPN"},
+            }},
         ]
         # Keep stdin open while replies are being generated; EOF shuts down the SDK task group.
         with subprocess.Popen([sys.executable, "-B", "-m", "jlc_agent.mcp_server"],
@@ -121,6 +131,18 @@ class RfqPrimitivesMcpTest(unittest.TestCase):
             "jlc_rfq_preview": ({"parts", "owned_rows", "remove_rows"}, [], True),
             "jlc_rfq_apply_draft": ({"parts", "digest", "owned_rows", "remove_rows"}, [], False),
             "jlc_rfq_history": ({"limit", "page", "search"}, [], True),
+            "jlc_global_providers": (set(), [], True),
+            "jlc_global_search": ({"keyword", "providers", "limit", "page"}, ["keyword"], True),
+            "jlc_bom_files": ({"limit", "page"}, [], True),
+            "jlc_bom_read": ({"bom_id", "boards", "only_unmatched"}, [], True),
+            "jlc_bom_match_part": (
+                {
+                    "bom_row_id", "source", "code", "mpn", "maker",
+                    "provider", "provider_part", "source_part_id", "description", "bom_id", "boards",
+                },
+                ["bom_row_id", "source"],
+                False,
+            ),
         }
         for name, (keys, required, readonly) in expected_rfq.items():
             with self.subTest(name=name):
@@ -140,6 +162,10 @@ class RfqPrimitivesMcpTest(unittest.TestCase):
             (5, "1 to 20"),
             (6, "nonempty list"),
             (7, "1 to 100"),
+            (8, "nonblank string"),
+            (9, "1 to 100"),
+            (10, "1 to 100000"),
+            (11, "Invalid C-code"),
         ):
             with self.subTest(call_id=call_id):
                 self.assertTrue(replies[call_id]["result"]["isError"])
@@ -216,6 +242,75 @@ class RfqPrimitivesMcpTest(unittest.TestCase):
                 mcp_server.jlc_rfq_history(limit=101)
             session_cls.assert_not_called()
             history_fn.assert_not_called()
+
+    def test_global_sourcing_and_bom_tools_forwarding(self):
+        from jlc_agent import mcp_server, rfq_global
+        from jlc_agent.app import JlcError
+
+        fake_session = MagicMock()
+        fake_session.__enter__.return_value = fake_session
+        with patch.object(mcp_server, "Session", return_value=fake_session) as session_cls, \
+                patch.object(rfq_global, "providers", return_value=[{"id": "digikey", "name": "DigiKey"}]) as prov_fn, \
+                patch.object(rfq_global, "search_global", return_value={"total": 1, "parts": []}) as search_fn, \
+                patch.object(rfq_global, "bom_files", return_value={"total": 1, "files": []}) as files_fn, \
+                patch.object(rfq_global, "bom_read", return_value={"bom_id": "b1", "counts": {}}) as read_fn, \
+                patch.object(rfq_global, "bom_match_part", return_value={"bom_id": "b1", "source": "global"}) as match_fn:
+            self.assertEqual(mcp_server.jlc_global_providers(), [{"id": "digikey", "name": "DigiKey"}])
+            prov_fn.assert_called_once_with(fake_session)
+
+            self.assertEqual(
+                mcp_server.jlc_global_search("STM32", providers=["digikey"], limit=5, page=2),
+                {"total": 1, "parts": []},
+            )
+            search_fn.assert_called_once_with(fake_session, "STM32", providers_list=["digikey"], limit=5, page=2)
+
+            self.assertEqual(mcp_server.jlc_bom_files(limit=10, page=2), {"total": 1, "files": []})
+            files_fn.assert_called_once_with(fake_session, limit=10, page=2)
+
+            self.assertEqual(
+                mcp_server.jlc_bom_read(bom_id="b1", boards=20, only_unmatched=True),
+                {"bom_id": "b1", "counts": {}},
+            )
+            read_fn.assert_called_once_with(fake_session, bom_id="b1", boards=20, only_unmatched=True)
+
+            self.assertEqual(
+                mcp_server.jlc_bom_match_part(
+                    bom_row_id="r1",
+                    source="global",
+                    mpn="TPS62840",
+                    maker="TI",
+                    provider="digikey",
+                    provider_part="296-1",
+                    source_part_id=None,
+                    code=None,
+                    bom_id="b1",
+                    boards=10,
+                ),
+                {"bom_id": "b1", "source": "global"},
+            )
+            match_fn.assert_called_once_with(
+                fake_session,
+                bom_row_id="r1",
+                source="global",
+                bom_id="b1",
+                boards=10,
+                code=None,
+                mpn="TPS62840",
+                maker="TI",
+                provider="digikey",
+                provider_part="296-1",
+                source_part_id=None,
+                description=None,
+            )
+
+            match_fn.side_effect = JlcError("row not found")
+            with self.assertRaisesRegex(mcp_server.ToolError, "row not found"):
+                mcp_server.jlc_bom_match_part(bom_row_id="r1", source="jlcpcb", code="C123", mpn="OPN")
+
+            session_cls.reset_mock()
+            with self.assertRaisesRegex(mcp_server.ToolError, "1 to 50"):
+                mcp_server.jlc_global_search("OPN", limit=51)
+            session_cls.assert_not_called()
 
 
 if __name__ == "__main__":

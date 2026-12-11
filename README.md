@@ -100,6 +100,8 @@ Then ask for things like "what is JLC waiting on me for?", "when will my assembl
 | `jlc_rfq_preview` | Preview exact C-code/quantity/target_price/lead_days/removal draft changes without editing |
 | `jlc_rfq_apply_draft` | Apply a reviewed preview to the open draft; never submits |
 | `jlc_rfq_history` | Read past Parts Request Quote submissions for this account |
+| `jlc_global_providers`, `jlc_global_search` | List Global Sourcing providers; search Global Sourcing parts and offers |
+| `jlc_bom_files`, `jlc_bom_read`, `jlc_bom_match_part` | List BOM Tool files; read BOM match results; match a BOM row to Global Sourcing or JLCPCB |
 | `jlc_cpl_check` | Fit every part against JLC's own footprint; write a corrected CPL |
 | `jlc_preflight` | Every check before ordering: files, BOM, placements, spec, stock, DRC |
 | `jlc_endpoints`, `jlc_api`, `jlc_trace` | Search every call JLC's pages make; make any read; record what a page sends |
@@ -119,6 +121,11 @@ Read tools are annotated read-only. Everything else is not, so your client asks 
 - **`jlc_rfq_preview(parts=None, owned_rows=None, remove_rows=None)`** — previews `parts` as `[{"code": "C12345", "quantity": 120, "target_price": "0.0025", "lead_days": 14}]` (where `target_price` and `lead_days` are optional) and/or `remove_rows` as `[{"row": 2, "code": "C67890"}]` against the open draft. If a desired code already exists, explicitly declare it in `owned_rows`, e.g. `[{"row": 2, "code": "C12345"}]`, only if that exact row belongs to your request. Other existing-code collisions, duplicate codes, and unresolved rows block the preview. Edits nothing and returns an approval `digest`.
 - **`jlc_rfq_apply_draft(parts=None, digest="", owned_rows=None, remove_rows=None)`** — after explicit user review of the preview diff, applies it using the exact `digest`, `parts`, `owned_rows`, and `remove_rows`. A changed tab, account, draft, or payload invalidates the preview. On a lookup or edit error, the tool reports what it verified and where it stopped; earlier edits and an unfinished row can remain, so inspect the open form before making a new preview. The tools never submit or roll back the draft; the user reviews and submits manually if they choose.
 - **`jlc_rfq_history(limit=20, page=1, search="")`** — reads past Parts Request Quote submissions for this account with 1-based pagination (`limit` 1 to 100) and optional search keyword.
+- **`jlc_global_providers()`** — lists available JLCPCB Global Sourcing distributors.
+- **`jlc_global_search(keyword, providers=None, limit=10, page=1)`** — searches Global Sourcing parts across selected provider IDs (or all available providers when omitted) with 1-based pagination (`limit` 1 to 50).
+- **`jlc_bom_files(limit=20, page=1)`** — lists uploaded BOM Tool files and reports `active_bom_id` if a BOM Tool result tab is open in JLCONE.
+- **`jlc_bom_read(bom_id=None, boards=5, only_unmatched=False)`** — reads BOM Tool match buckets (`not_matched`, `global_sourcing`, `not_selected`, and optionally `jlc_matched`) for `bom_id` or the currently open BOM Tool tab.
+- **`jlc_bom_match_part(bom_row_id, source, ...)`** — matches a BOM Tool row to a Global Sourcing offer (`source="global"`) or a JLCPCB part (`source="jlcpcb"`), verifies the match on readback, and best-effort refreshes the open BOM Tool tab.
 
 ## Use it from the command line
 

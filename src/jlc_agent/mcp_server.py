@@ -27,7 +27,7 @@ from . import account, catalog
 from . import watch as watching
 from .app import PORT, SITE, JlcError, Session, api_path, classify, gate, open_tab, start, status
 from .quote import prepare, summary, trace
-from . import orient, preflight, rfq, rfq_attrition, rfq_stock
+from . import orient, preflight, rfq, rfq_attrition, rfq_global, rfq_stock
 
 INSTRUCTIONS = """\
 Works with the user's JLCPCB account through JLCONE, JLC's desktop app, as the user sees it: orders
@@ -51,6 +51,12 @@ without editing (supporting quantity, optional target_price and lead_days, owned
 remove_rows), and jlc_rfq_history to read past submitted RFQ quotes. Only after explicit user
 approval of the preview diff, call jlc_rfq_apply_draft with the exact digest, parts, owned_rows,
 and remove_rows. Never submit.
+
+For Global Sourcing search and BOM Tool matching, use jlc_global_providers to list distributors,
+jlc_global_search to search parts across selected or all providers, jlc_bom_files to list uploaded
+BOM Tool files (and detect any open BOM Tool result tab), jlc_bom_read to inspect matched and
+unmatched BOM rows, and jlc_bom_match_part (only when the user asks to match a row) to bind a BOM
+row to a Global Sourcing offer or a JLCPCB part and refresh the open BOM Tool tab.
 
 For anything the named tools do not cover, find the call with jlc_endpoints and make it with jlc_api;
 jlc_trace shows exactly what a page sends when the user does something once in the app."""
@@ -327,6 +333,92 @@ def jlc_rfq_history(limit: int = 20, page: int = 1, search: str = "") -> dict:
     if not isinstance(search, str):
         raise JlcError("search must be a string.")
     return _with_session(lambda jlc: account.rfq_history(jlc, limit=limit, page=page, search=search))
+
+
+@tool(READ, "List Global Sourcing providers")
+def jlc_global_providers() -> list[dict]:
+    """List available JLCPCB Global Sourcing distributors (id and display name)."""
+    return _with_session(rfq_global.providers)
+
+
+@tool(READ, "Search Global Sourcing parts")
+def jlc_global_search(keyword: str, providers: list[str] | None = None, limit: int = 10,
+                      page: int = 1) -> dict:
+    """Search JLCPCB Global Sourcing parts across selected provider IDs (or all available providers
+    when omitted), with 1-based `page` pagination (`limit` 1 to 50). Returns parts with distributor
+    offers, stock, MOQ, lead time, attrition, and price tiers."""
+    rfq_global._validate_search_global(keyword, providers, limit, page)
+    return _with_session(
+        lambda jlc: rfq_global.search_global(jlc, keyword, providers_list=providers, limit=limit, page=page)
+    )
+
+
+@tool(READ, "List BOM Tool files")
+def jlc_bom_files(limit: int = 20, page: int = 1) -> dict:
+    """List uploaded BOM Tool files (`limit` 1 to 100, 1-based `page`) and report `active_bom_id`
+    if a JLCONE BOM Tool result tab is currently open."""
+    rfq_global._validate_bom_files(limit, page)
+    return _with_session(lambda jlc: rfq_global.bom_files(jlc, limit=limit, page=page))
+
+
+@tool(READ, "Read BOM Tool match results")
+def jlc_bom_read(bom_id: str | None = None, boards: int = 5, only_unmatched: bool = False) -> dict:
+    """Read BOM Tool match results for `bom_id` (or the currently open BOM Tool result tab when
+    omitted) for `boards` boards (1 to 100000). Returns bucket counts, `not_matched`,
+    `global_sourcing`, `not_selected`, and (unless `only_unmatched=True`) `jlc_matched`."""
+    rfq_global._validate_bom_read(bom_id, boards, only_unmatched)
+    return _with_session(
+        lambda jlc: rfq_global.bom_read(jlc, bom_id=bom_id, boards=boards, only_unmatched=only_unmatched)
+    )
+
+
+@tool(CHANGE, "Match a BOM Tool row to a Global Sourcing or JLCPCB part")
+def jlc_bom_match_part(
+    bom_row_id: str,
+    source: Literal["global", "jlcpcb"],
+    code: str | None = None,
+    mpn: str | None = None,
+    maker: str | None = None,
+    provider: str | None = None,
+    provider_part: str | None = None,
+    source_part_id: str | None = None,
+    description: str | None = None,
+    bom_id: str | None = None,
+    boards: int = 5,
+) -> dict:
+    """Match a BOM Tool row (`bom_row_id`) to a Global Sourcing offer (`source="global"`, requiring
+    `provider`, `provider_part`, `mpn`, `maker`, optional `code` and `source_part_id`) or a JLCPCB
+    library part (`source="jlcpcb"`, requiring exact uppercase `code` and `mpn`, optional
+    `description`), verify the update on readback, and best-effort refresh the open BOM Tool tab."""
+    rfq_global._validate_bom_match_part(
+        bom_row_id=bom_row_id,
+        source=source,
+        bom_id=bom_id,
+        boards=boards,
+        code=code,
+        mpn=mpn,
+        maker=maker,
+        provider=provider,
+        provider_part=provider_part,
+        source_part_id=source_part_id,
+        description=description,
+    )
+    return _with_session(
+        lambda jlc: rfq_global.bom_match_part(
+            jlc,
+            bom_row_id=bom_row_id,
+            source=source,
+            bom_id=bom_id,
+            boards=boards,
+            code=code,
+            mpn=mpn,
+            maker=maker,
+            provider=provider,
+            provider_part=provider_part,
+            source_part_id=source_part_id,
+            description=description,
+        )
+    )
 
 
 @tool(CHANGE, "Check placements against JLC's footprints")

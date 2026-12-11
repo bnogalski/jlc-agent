@@ -85,6 +85,8 @@ KNOWN_READS = {
     "/overseas-pcb-order/v1/newOrder/downInvoicePDF",
     "/overseas-pcb-order/v1/confirmFile/confirmFileDetail",
     "/overseas-flex-heater-platform/confirmFile/confirmFileDetail",
+    "/overseas-smt-component-order-platform/v1/overseasSmtComponentOrder/componentSearch/shopComponentFuzzySearch",
+    "/overseas-smt-component-order-platform/v1/overseasSmtComponentOrder/componentSearch/shopComponentSearch",
 }
 # Opening a message marks it read on the site, so it counts as a change.
 NEVER_READ = {"selectMessageNoticeDetail"}
