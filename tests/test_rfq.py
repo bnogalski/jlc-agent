@@ -424,7 +424,7 @@ class TestRfq(unittest.TestCase):
         stuck_cdp.evaluate.return_value = False
         self.app_Cdp.side_effect = [open_cdp, stuck_cdp]
         self.targets.side_effect = [[uc_tab], [uc_tab, self.tab]]
-        with patch.object(jlc_app.time, 'monotonic', side_effect=[0.0, 1.0, 2.0, 3.0, 13.0, 13.0]), \
+        with patch.object(jlc_app.time, 'monotonic', side_effect=[0.0, 1.0, 2.0, 3.0, 26.0, 26.0]), \
                 patch.object(jlc_app.time, 'sleep'):
             with self.assertRaisesRegex(JlcError, 'did not finish rendering'):
                 rfq.open_page('request_quote')
@@ -434,7 +434,7 @@ class TestRfq(unittest.TestCase):
         self.app_Cdp.return_value = open_cdp
         self.targets.side_effect = None
         self.targets.return_value = [uc_tab]
-        with patch.object(jlc_app.time, 'monotonic', side_effect=[0.0, 1.0, 13.0]), patch.object(jlc_app.time, 'sleep'):
+        with patch.object(jlc_app.time, 'monotonic', side_effect=[0.0, 1.0, 26.0]), patch.object(jlc_app.time, 'sleep'):
             with self.assertRaisesRegex(JlcError, 'manually'):
                 rfq.open_page('request_quote')
 

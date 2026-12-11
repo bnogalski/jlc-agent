@@ -308,7 +308,7 @@ def open_tab(
     wait_ready: bool = False,
     match_url: Callable[[str], bool] | None = None,
     ready_js: str | None = None,
-    timeout: float = 12.0,
+    timeout: float = 25.0,
 ) -> dict:
     """Open `url` in JLCONE via CDP `window.open` when a jlcpcb.com tab is live, falling back to `jlcone://`.
 

@@ -166,12 +166,12 @@ class _Collector:
         loader = result.get('loaderId')
 
         def committed(left):
-            frame = self._cdp.send('Page.getFrameTree', timeout=min(left, 4))['frameTree']['frame']
+            frame = self._cdp.send('Page.getFrameTree', timeout=max(2.0, min(left, 4.0)))['frameTree']['frame']
             if frame.get('id') != result['frameId']:
                 raise JlcError('Dedicated Order Guide main frame changed.')
             return frame.get('url') == url and (not loader or frame.get('loaderId') == loader)
 
-        if not _wait(committed, 8):
+        if not _wait(committed, 15):
             raise JlcError('Public Order Guide search URL did not commit before timeout.')
         self._url = url
 
@@ -198,7 +198,7 @@ class _Collector:
 
             def act(action, left):
                 args = json.dumps([url, code, side, str(boards), str(per_board), action])
-                result = self._cdp.evaluate(f'({_GUIDE})(...{args})', timeout=min(left, 4))
+                result = self._cdp.evaluate(f'({_GUIDE})(...{args})', timeout=max(2.0, min(left, 4.0)))
                 if result and result.get('error'):
                     raise JlcError(result['error'])
                 return result
@@ -213,7 +213,7 @@ class _Collector:
                 rendered = bool(state and state.get('missing'))
                 return state and state.get('opened')
 
-            if not _wait(open_exact, 8):
+            if not _wait(open_exact, 15):
                 uncertain |= not rendered
                 continue
 

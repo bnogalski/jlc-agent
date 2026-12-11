@@ -131,9 +131,13 @@ FORM = r"""((url, action, expected, row, value) => {
     input.focus();
     if (document.activeElement !== input || !input.isConnected || location.href !== url)
       return fail(`RFQ row ${row + 1} ${action} could not be focused`);
+    if (!document.hasFocus())
+      input.dispatchEvent(new FocusEvent('focus', {bubbles: false}));
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
     input.dispatchEvent(new Event('input', {bubbles: true}));
     input.blur();
+    if (!document.hasFocus())
+      input.dispatchEvent(new FocusEvent('blur', {bubbles: false}));
   } else if (action === 'remove') {
     const btn = controls[row]?.remove;
     if (off(btn) || focused?.matches('input, textarea, select, [contenteditable]'))
