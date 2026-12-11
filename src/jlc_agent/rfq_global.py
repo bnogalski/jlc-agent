@@ -452,15 +452,16 @@ def bom_match_part(
     if source == "global":
         entry = {
             "matchType": 2,
-            "originType": None,
-            "sourcePartId": cleaned["source_part_id"],
             "provider": cleaned["provider"],
             "productCodeProvider": cleaned["provider_part"],
             "componentBrand": cleaned["maker"],
             "componentModel": cleaned["mpn"],
-            "componentCode": cleaned["code"],
             "bomResultAccessId": row_id,
         }
+        if cleaned["source_part_id"] is not None:
+            entry["sourcePartId"] = cleaned["source_part_id"]
+        if cleaned["code"] is not None:
+            entry["componentCode"] = cleaned["code"]
     else:
         entry = {
             "matchType": 3,
@@ -479,6 +480,7 @@ def bom_match_part(
             "updateStrategy": 4,
             "fileRecordAccessId": resolved_id,
             "updateBomDetailVoList": [entry],
+            "loading": False,
         },
         write=True,
     )
@@ -490,6 +492,11 @@ def bom_match_part(
         None,
     )
     if verified_row is None:
+        if source == "global":
+            raise JlcError(
+                f"BOM row {row_id} was sent to JLCPCB (HTTP 200) but did not appear in global_sourcing on readback. "
+                "JLCPCB's BOM Tool only promotes Global Sourcing matches whose componentCode exists in JLCPCB's SMT catalog."
+            )
         raise JlcError(
             f"BOM row {row_id} was updated but did not appear in {target_bucket} on readback."
         )

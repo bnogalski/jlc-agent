@@ -430,17 +430,16 @@ class BomMatchPartTest(unittest.TestCase):
                 "fileRecordAccessId": "bom-9",
                 "updateBomDetailVoList": [{
                     "matchType": 2,
-                    "originType": None,
-                    "sourcePartId": None,
                     "provider": "digikey",
                     "productCodeProvider": "296-TPS62840DLCRCT-ND",
                     "componentBrand": "TI",
                     "componentModel": "TPS62840DLCR",
-                    "componentCode": None,
                     "bomResultAccessId": "row-42",
                 }],
+                "loading": False,
             },
         ))
+        self.assertNotIn("originType", write_call.args[2]["updateBomDetailVoList"][0])
         self.assertEqual(write_call.kwargs, {"write": True})
         self.assertIn('dispatch?.("app/getMatchResult")', fake_cdp.evaluate.call_args.args[0])
 
@@ -501,6 +500,7 @@ class BomMatchPartTest(unittest.TestCase):
                 "describe": "Buck converter",
                 "componentModelEn": "TPS62840DLCR",
             }],
+            "loading": False,
         })
         self.assertEqual(write_call.kwargs, {"write": True})
 
@@ -549,6 +549,10 @@ class BomMatchPartTest(unittest.TestCase):
             )
         self.assertEqual(result["matched"]["bom_row_id"], "row-42")
         self.assertFalse(result["ui_refreshed"])
+        write_entry = jlc.api.call_args_list[1].args[2]["updateBomDetailVoList"][0]
+        self.assertEqual(write_entry["sourcePartId"], "sp-1")
+        self.assertEqual(write_entry["componentCode"], "C9900167682")
+        self.assertNotIn("originType", write_entry)
 
     def test_unknown_bom_row_id_refused_without_write(self):
         jlc = MagicMock()
@@ -575,6 +579,20 @@ class BomMatchPartTest(unittest.TestCase):
                 bom_id="bom-77",
                 code="C2654123",
                 mpn="TPS62840DLCR",
+            )
+        jlc.api.side_effect = [self._unmatched_response(), None, self._unmatched_response()]
+        with self.assertRaisesRegex(JlcError, "SMT catalog"):
+            rfq_global.bom_match_part(
+                jlc,
+                bom_row_id="row-42",
+                source="global",
+                bom_id="bom-77",
+                code="C917473",
+                mpn="BZX84C4V7-E3-08",
+                maker="Vishay",
+                provider="rscomponents",
+                provider_part="BZX84C4V7-E3-08",
+                source_part_id="1652863",
             )
 
     def test_invalid_inputs_refused_before_api(self):

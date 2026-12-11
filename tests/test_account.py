@@ -76,6 +76,7 @@ class PartsTest(unittest.TestCase):
         for data in ([], {"componentPageInfo": []}, *(
             {"componentPageInfo": page} for page in (
                 {"total": 0, "list": {}}, {"list": []}, {"total": False, "list": []},
+                {"total": False, "list": None}, {"total": 1, "list": None},
                 {"total": 1, "list": [None]},
                 {"total": 1, "list": [{"componentPrices": {}}]},
                 {"total": 1, "list": [{"componentPrices": [None]}]},
@@ -86,6 +87,8 @@ class PartsTest(unittest.TestCase):
             with self.subTest(data=data), self.assertRaisesRegex(JlcError, r"^Invalid parts catalogue "):
                 parts(FakeSession(data), "OPN")
         self.assertEqual(parts(FakeSession({"componentPageInfo": {"total": 0, "list": []}}), "OPN"),
+                         {"total": 0, "parts": []})
+        self.assertEqual(parts(FakeSession({"componentPageInfo": {"total": 0, "list": None}}), "OPN"),
                          {"total": 0, "parts": []})
 
     def test_default_and_explicit_page_keep_legacy_shape(self):

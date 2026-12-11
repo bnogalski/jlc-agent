@@ -182,7 +182,11 @@ def parts(jlc: Session, keyword: str, limit: int = 10, *, page: int = 1) -> dict
     if not isinstance(page_info, dict):
         raise JlcError("Invalid parts catalogue page")
     total, items = page_info.get("total"), page_info.get("list")
-    if type(total) is not int or total < 0 or not isinstance(items, list):
+    if type(total) is not int or total < 0:
+        raise JlcError("Invalid parts catalogue total or listing array")
+    if items is None and total == 0:
+        items = []
+    if not isinstance(items, list):
         raise JlcError("Invalid parts catalogue total or listing array")
     found = []
     for item in items:
