@@ -32,6 +32,12 @@ MAX_LEAD_DAYS = 365
 # nondeterministically on ~168-row applies), and the row usually resolves moments after a
 # premature stop, so the lookup phase waits far longer than the local DOM edits.
 LOOKUP_TIMEOUT = 45.0
+# A row's asynchronous part lookup can finish after its quantity edit was already verified,
+# and the site's fill rewrites the row, resetting the quantity input to the site default of 1
+# (E2E 2026-12-13: five rows of a ~168-row apply ended at quantity 1 with status applied).
+# Before declaring applied, the final sweep re-asserts the approved values until a stable
+# readback matches the draft, using the same generous deadline class as the lookup phase.
+SWEEP_TIMEOUT = 45.0
 
 # Keep the observation and the precondition for a DOM edit in the same JS turn.
 # No persistent helpers, navigation, generic button names, or network calls.
@@ -311,9 +317,11 @@ def _inputs(parts: list[dict] | None, owned_rows: list[dict] | None,
         raise JlcError("owned_rows must be a list of {row, code}.")
     listed = set()
     for item in owned:
+        # An owned row only declares an existing form row to keep; its code need not reappear
+        # in parts (delta-only adds are valid). _plan checks the code against the open form.
         if (not isinstance(item, dict) or set(item) != {"row", "code"} or not _code(item["code"])
-                or type(item["row"]) is not int or item["row"] < 1 or item["code"] not in seen):
-            raise JlcError("Each owned row needs a positive 1-based row number and an exact desired C-code.")
+                or type(item["row"]) is not int or item["row"] < 1):
+            raise JlcError("Each owned row needs a positive 1-based row number and an exact uppercase C-code.")
         if item["row"] in listed:
             raise JlcError(f"Duplicate owned RFQ row {item['row']}.")
         listed.add(item["row"])
@@ -482,6 +490,107 @@ def _lookup_step(draft: Draft, before: dict, index: int, code: str, qty: str,
         return None
 
 
+def _desired_fields(step: dict) -> set:
+    fields = {"quantity"}
+    if "target_price" in step:
+        fields.add("target_price")
+    if "lead_days" in step:
+        fields.add("lead_days")
+    return fields
+
+
+def _late_drift_is_reassertable(before: dict, after: dict, steps: list[dict]) -> bool:
+    """True when the only drift is on fields the final sweep may re-assert.
+
+    A row's code cell is its identity and the row count must not move, so drift anywhere
+    else than an approved step row's tolerated fields stops the apply exactly as before.
+    On a step row the site may finish its part fill late -- rewriting the MPN input and
+    resetting the quantity (or a field the draft specifies) -- and the sweep re-asserts
+    the approved value instead of trusting the earlier verification.
+    """
+    old, new = before["rows"], after["rows"]
+    if len(old) != len(new):
+        return False
+    tolerated = {step["code"]: {"mpn"} | _desired_fields(step)
+                 for step in steps if step["action"] != "remove"}
+    for previous, current in zip(old, new):
+        if previous["code"] != current["code"]:
+            return False
+        allowed = tolerated.get(previous["code"])
+        if allowed is None:
+            if previous != current:
+                return False
+        elif any(current[field] != previous[field] for field in FIELDS if field not in allowed):
+            return False
+    return True
+
+
+def _draft_mismatches(state: dict, steps: list[dict]) -> list[tuple[int, str, str, str]]:
+    """Approved field values that drifted, as (row index, code, field, expected)."""
+    index = {}
+    for i, row in enumerate(state["rows"]):
+        if row["code"]:
+            if row["code"] in index:
+                raise JlcError(f"Duplicate existing RFQ code {row['code']} in rows "
+                               f"{index[row['code']] + 1} and {i + 1}.")
+            index[row["code"]] = i
+    expected = {}
+    for step in steps:
+        if step["action"] != "remove":
+            values = {"quantity": str(step["quantity"])}
+            if "target_price" in step:
+                values["target_price"] = step["target_price"]
+            if "lead_days" in step:
+                values["lead_days"] = str(step["lead_days"])
+            expected[step["code"]] = values
+    rows = state["rows"]
+    mismatches = []
+    for code, values in expected.items():
+        i = index.get(code)
+        if i is None:
+            raise JlcError(f"RFQ code {code} is missing from the draft rows after its verified edit.")
+        mismatches.extend((i, code, field, value) for field, value in values.items()
+                          if rows[i][field] != value)
+    return mismatches
+
+
+def _mismatch_error(mismatches: list[tuple[int, str, str, str]], state: dict) -> str:
+    details = "; ".join(f"row {i + 1} ({code}) shows {field} {state['rows'][i][field]!r}, "
+                        f"expected {value!r}" for i, code, field, value in mismatches)
+    return f"RFQ rows no longer match the approved draft after the final sweep: {details}."
+
+
+def _final_sweep(draft: Draft, state: dict, steps: list[dict]) -> dict:
+    """Re-assert approved field values until a stable readback matches the draft.
+
+    applied is declared only from a readback that still matches every approved step, so
+    a site fill that resets a row after its verified edit is re-edited rather than
+    trusted, and a drift that cannot be healed stops with the exact row and value.
+    """
+    deadline = time.monotonic() + SWEEP_TIMEOUT
+    while True:
+        draft.settle()
+        fresh = draft.snapshot()
+        if fresh == state:
+            return state
+        if not _late_drift_is_reassertable(state, fresh, steps):
+            raise JlcError("RFQ changed after the last verified edit.")
+        if time.monotonic() >= deadline:
+            mismatches = _draft_mismatches(fresh, steps)
+            raise JlcError(_mismatch_error(mismatches, fresh) if mismatches
+                           else "RFQ kept changing after the last verified edit.")
+        state = fresh
+        mismatches = _draft_mismatches(state, steps)
+        if not mismatches:
+            continue
+        for i, code, field, value in mismatches:
+            draft.edit(field, state, i, value)
+            draft.settle()
+            readback = _verify(draft, state, i, code, field, value)
+            assert readback is not None  # field verification either returns a state or raises
+            state = readback
+
+
 def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: list[dict] | None = None,
                 remove_rows: list[dict] | None = None) -> dict:
     """Edit the approved draft without submitting it."""
@@ -561,10 +670,8 @@ def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: l
                         assert readback is not None
                         state = readback
                 verified.append(step)
-            step, phase = None, "final readback"
-            final = draft.snapshot()
-            if final != state:
-                raise JlcError("RFQ changed after the last verified edit.")
+            step, phase = None, "final sweep"
+            final = _final_sweep(draft, state, plan["steps"])
             return {"status": "applied", "verified": verified, "draft": _public(final), "submitted": False}
         except Exception as error:
             # Transport can fail after the browser already ran a command. Do not retry or undo it.

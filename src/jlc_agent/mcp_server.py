@@ -340,8 +340,9 @@ def jlc_rfq_preview(parts: list[dict] | None = None, owned_rows: list[dict] | No
     """Preview parts as [{code, quantity, target_price?, lead_days?}] (exact LCSC C-code, positive
     integer quantity, optional positive target_price up to 1000000 and integer lead_days 1..365)
     and/or remove_rows as [{row, code}] against the open draft. Existing codes are refused unless
-    explicitly declared in owned_rows as [{row, code}] using 1-based rows from jlc_rfq_read. Show
-    the plan to the user; this tool edits nothing."""
+    explicitly declared in owned_rows as [{row, code}] using 1-based rows from jlc_rfq_read; an
+    owned row without a parts entry is kept unchanged, so parts may be a pure delta of new codes.
+    Show the plan to the user; this tool edits nothing."""
     return rfq.preview(parts, owned_rows, remove_rows)
 
 

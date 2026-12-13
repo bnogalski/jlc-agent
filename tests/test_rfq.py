@@ -36,6 +36,9 @@ class FakeCdp:
         self.expanded_error = None
         self.resolved_mpn = None
         self.lookup_pumps = 0
+        self.late_fill = None
+        self.skip_late_fill_read = False
+        self.quantity_edit_count = 0
 
     def __enter__(self):
         return self
@@ -81,6 +84,19 @@ class FakeCdp:
             return {'selected': True}
         if self.expanded_open:
             return {'error': 'RFQ has an open expanded selector; resolve it manually'}
+        # The site can finish a row's part lookup after its quantity edit was already
+        # verified: the late fill rewrites the row on a later read, resetting the quantity
+        # input to the site default. It only lands once a quantity edit happened in this
+        # apply, on a row that already shows a quantity, and never on the readback directly
+        # following an edit (time passes between reads).
+        if action == 'read':
+            skip, self.skip_late_fill_read = self.skip_late_fill_read, False
+            if (self.late_fill is not None and not skip and self.quantity_edit_count
+                    and self.rows[self.late_fill[0]]['quantity'] not in (None, '')):
+                index, quantity, persistent = self.late_fill
+                self.rows[index]['quantity'] = quantity
+                if not persistent:
+                    self.late_fill = None
         state = dict(document=self.document, rows=copy.deepcopy(self.rows))
         if action == 'read':
             return state
@@ -103,6 +119,8 @@ class FakeCdp:
                 self.rows[i]['quantity'] = value
             if self.collateral:
                 self.rows[i]['target_price'] = '9'
+            self.quantity_edit_count += 1
+            self.skip_late_fill_read = True
         elif action in ('target_price', 'lead_days'):
             assert self.rows[i]['code']
             self.rows[i][action] = value
@@ -224,6 +242,37 @@ class TestRfq(unittest.TestCase):
         self.cdp.rows[1] = row(mpn='user typed')
         with self.assertRaisesRegex(JlcError, 'unresolved'):
             rfq.preview([part()], owned)
+        self.assertEqual(self.cdp.edits, [])
+
+    def test_owned_rows_delta_only_parts_are_accepted(self):
+        # E2E 2026-12-13: preview rejected owned_rows + parts holding only new codes (the owned
+        # codes not repeated in parts) with the row-format error, forcing the full-list recipe.
+        # owned_rows marks existing rows to keep; parts may overlap them (update) or not (delta).
+        existing = row('C123', 'OEM123', '42', '0.10', '5')
+        self.cdp.rows = [existing.copy(), row()]
+        owned = [dict(row=1, code='C123')]
+        delta = [part('C124', 7)]
+        plan = rfq.preview(delta, owned)
+        self.assertEqual([(s['action'], s['row']) for s in plan['steps']], [('fill_empty', 2)])
+        self.assertEqual(plan['owned_rows'], owned)
+        result = rfq.apply_draft(delta, plan['digest'], owned)
+        self.assertEqual(result['status'], 'applied', result)
+        self.assertEqual(result['verified'], plan['steps'])
+        self.assertEqual(self.cdp.rows[0], existing)
+        self.assertEqual(self.cdp.rows[1], row('C124', 'C124', '7', '', ''))
+        self.assertEqual(self.cdp.edits, [('mpn', 1, 'C124'), ('quantity', 1, '7')])
+
+    def test_owned_rows_format_error_tells_the_real_condition(self):
+        # The old message blamed the row format while _inputs actually also required every
+        # owned code to reappear in parts; the message must describe only the format check.
+        for bad in (dict(row=0, code='C123'), dict(row='1', code='C123'), dict(row=1, code='c123'),
+                    dict(row=1), dict(code='C123'), dict(row=1, code='C123', quantity=2)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(JlcError, '1-based row number'):
+                rfq.preview([part()], [bad])
+        # An owned code absent from parts is checked against the open form, not rejected upfront.
+        self.cdp.rows = [row('C123', 'OEM123', '42', '', '')]
+        with self.assertRaisesRegex(JlcError, 'does not contain exact code'):
+            rfq.preview([part('C124')], [dict(row=1, code='C999')])
         self.assertEqual(self.cdp.edits, [])
 
     def test_verified_mixed_changes_no_submit(self):
@@ -513,6 +562,53 @@ class TestRfq(unittest.TestCase):
         self.assertEqual(report['stopped_at']['phase'], 'part lookup')
         self.assertEqual(report['verified'], [])
         self.assertFalse(report['submitted'])
+
+    def test_late_site_quantity_fill_is_swept_back_to_the_draft(self):
+        # E2E 2026-12-13: rows whose part lookup finished asynchronously after the verified
+        # quantity edit landed with the site's default quantity 1, while apply still reported
+        # applied. The final sweep must re-assert the approved quantity before any success.
+        self.cdp.late_fill = (0, '1', False)
+        wanted = [part()]
+        plan = rfq.preview(wanted)
+        result = rfq.apply_draft(wanted, plan['digest'])
+        self.assertEqual(result['status'], 'applied', result)
+        self.assertEqual(result['verified'], plan['steps'])
+        self.assertEqual(self.cdp.rows[0], row('C123', 'C123', '42', '', ''))
+        self.assertFalse(result['submitted'])
+        self.assertEqual(self.cdp.edits, [('mpn', 0, 'C123'), ('quantity', 0, '42'),
+                                          ('quantity', 0, '42')])
+
+    def test_unhealed_quantity_drift_stops_instead_of_declaring_applied(self):
+        # The minimum guarantee: applied/verified may never be declared while a row's
+        # quantity differs from the approved draft, so a drift the sweep cannot heal stops
+        # with the exact row, field and expected value instead of a false success.
+        self.cdp.late_fill = (0, '1', True)
+        wanted = [part()]
+        plan = rfq.preview(wanted)
+        with patch.object(rfq.time, 'monotonic', side_effect=itertools.count(0, 0.25)):
+            report = rfq.apply_draft(wanted, plan['digest'])
+        self.assertEqual(report['status'], 'stopped')
+        self.assertEqual(report['verified'], plan['steps'])
+        self.assertIn("row 1 (C123) shows quantity '1', expected '42'", report['error'])
+        self.assertEqual(report['stopped_at']['phase'], 'final sweep')
+        self.assertFalse(report['submitted'])
+        self.assertEqual(self.cdp.rows[0]['quantity'], '1')
+
+    def test_late_fill_outside_the_draft_stops_instead_of_being_masked(self):
+        # The sweep may only re-assert rows the approved draft owns: a late fill hitting a
+        # row outside the steps is unexpected drift and stops with the same guard the old
+        # final readback had, instead of silently accepting the site's default quantity.
+        self.cdp.rows = [row('C123', 'OEM123', '42', '', ''), row()]
+        self.cdp.late_fill = (0, '1', False)
+        delta = [part('C124', 7)]
+        owned = [dict(row=1, code='C123')]
+        plan = rfq.preview(delta, owned)
+        report = rfq.apply_draft(delta, plan['digest'], owned)
+        self.assertEqual(report['status'], 'stopped')
+        self.assertIn('changed after the last verified edit', report['error'])
+        self.assertEqual(report['stopped_at']['phase'], 'final sweep')
+        self.assertFalse(report['submitted'])
+        self.assertEqual(rfq.read()['rows'][0]['quantity'], '1')
 
     def test_draft_wait_keeps_tight_default_deadline(self):
         # Only the part-lookup phase is loosened; every other wait stays on the 10 s deadline.
