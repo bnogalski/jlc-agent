@@ -28,6 +28,10 @@ MAX_ROWS = 200
 MAX_QUANTITY = 9_999_999
 MAX_TARGET_PRICE = Decimal("1000000")
 MAX_LEAD_DAYS = 365
+# The site's part search answers one row's lookup well after 10 s on a large batch (seen
+# nondeterministically on ~168-row applies), and the row usually resolves moments after a
+# premature stop, so the lookup phase waits far longer than the local DOM edits.
+LOOKUP_TIMEOUT = 45.0
 
 # Keep the observation and the precondition for a DOM edit in the same JS turn.
 # No persistent helpers, navigation, generic button names, or network calls.
@@ -201,8 +205,8 @@ class Draft:
         if self.form(action, expected, index, value) != {"edited": True}:
             raise JlcError("RFQ edit did not return an acknowledgement.")
 
-    def wait(self, check, what: str) -> dict:
-        deadline = time.monotonic() + 10
+    def wait(self, check, what: str, timeout: float = 10.0) -> dict:
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if state := check():
                 return state
@@ -529,7 +533,8 @@ def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: l
                     draft.edit("mpn", state, i, code)
                     picked = [False]
                     state = draft.wait(lambda: _lookup_step(draft, state, i, code, qty, picked),
-                                       f"exact code {code} and its quantity input in row {i + 1}")
+                                       f"exact code {code} and its quantity input in row {i + 1}",
+                                       timeout=LOOKUP_TIMEOUT)
                 if action != "keep":
                     if action in ("add", "fill_empty", "update_quantity") or state["rows"][i]["quantity"] != qty:
                         phase = "quantity"

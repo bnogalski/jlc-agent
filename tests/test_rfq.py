@@ -1,8 +1,10 @@
 import asyncio
 import copy
 import importlib.util
+import itertools
 import json
 import unittest
+from typing import cast
 from unittest.mock import patch
 
 from jlc_agent import app as jlc_app, rfq
@@ -33,6 +35,7 @@ class FakeCdp:
         self.expanded_open = False
         self.expanded_error = None
         self.resolved_mpn = None
+        self.lookup_pumps = 0
 
     def __enter__(self):
         return self
@@ -46,6 +49,11 @@ class FakeCdp:
 
     def pump(self, seconds):
         if self.pending:
+            # A slow part search: the pending lookup resolves only after this many pumped
+            # event batches (each pump is one 0.25 s wait tick in the mocked clock).
+            if self.lookup_pumps > 0:
+                self.lookup_pumps -= 1
+                return
             index, code = self.pending
             update = dict(code=code, quantity='', target_price='', lead_days='')
             if self.resolved_mpn is not None:
@@ -475,6 +483,43 @@ class TestRfq(unittest.TestCase):
         self.assertIn('0 exact matches', report['error'])
         self.assertFalse(report['submitted'])
         self.assertEqual(self.cdp.edits, [('mpn', 0, 'C1525'), ('select_expanded', 0, 'C1525')])
+
+    def test_slow_part_lookup_outlasts_the_tight_edit_deadline(self):
+        # E2E 2026-12-13: a ~168-row batch stopped nondeterministically (rows 3/116/136) in the
+        # "part lookup" phase; the named row resolved right after the tool gave up on it. The
+        # site's part search answers some lookups seconds past 10 s, so the lookup phase needs
+        # a far longer deadline than the local DOM edits.
+        self.cdp.lookup_pumps = 48  # the pending lookup resolves after ~12 s of wait ticks
+        wanted = [part()]
+        plan = rfq.preview(wanted)
+        with patch.object(rfq.time, 'monotonic', side_effect=itertools.count(0, 0.25)):
+            result = rfq.apply_draft(wanted, plan['digest'])
+        self.assertEqual(result['status'], 'applied', result)
+        self.assertEqual(result['verified'], plan['steps'])
+        self.assertEqual(self.cdp.rows[0], row('C123', 'C123', '42', '', ''))
+        self.assertFalse(result['submitted'])
+
+    def test_unresolved_part_lookup_stops_with_the_same_timeout_error(self):
+        # The longer deadline is still a deadline: a lookup the site never answers stops with
+        # the same phase and error shape the tool always reported.
+        self.cdp.lookup_pumps = 10 ** 9
+        wanted = [part()]
+        plan = rfq.preview(wanted)
+        with patch.object(rfq.time, 'monotonic', side_effect=itertools.count(0, 0.25)):
+            report = rfq.apply_draft(wanted, plan['digest'])
+        self.assertEqual(report['status'], 'stopped')
+        self.assertIn('RFQ timed out waiting for exact code C123 and its quantity input in row 1',
+                      report['error'])
+        self.assertEqual(report['stopped_at']['phase'], 'part lookup')
+        self.assertEqual(report['verified'], [])
+        self.assertFalse(report['submitted'])
+
+    def test_draft_wait_keeps_tight_default_deadline(self):
+        # Only the part-lookup phase is loosened; every other wait stays on the 10 s deadline.
+        draft = rfq.Draft(self.tab, cast(rfq.Cdp, self.cdp))
+        with patch.object(rfq.time, 'monotonic', side_effect=itertools.count(0, 0.25)):
+            with self.assertRaisesRegex(JlcError, 'timed out waiting for nothing'):
+                draft.wait(lambda: None, 'nothing')
 
     @unittest.skipUnless(importlib.util.find_spec('mcp'), 'needs the mcp extra')
     def test_mcp_registration_annotations(self):
