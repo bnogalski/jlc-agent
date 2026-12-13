@@ -46,18 +46,26 @@ jlc_quote and the user finishes it in JLCONE, where the desktop-only prices appl
 For Parts Request Quote (RFQ):
 - jlc_open opens 'order_guide', 'request_quote', 'bom_tool', a batch number (W...), or any jlcpcb.com URL.
 - jlc_parts searches JLCPCB's SMT catalogue (1-based `page`, returning `price_tiers`, `min_order`,
-  `reel_qty`, and `attributes`).
+  `reel_qty`, and `attributes`). The RFQ form resolves ONLY codes from this catalogue.
 - jlc_inventory searches My Parts Lib, or with `codes=[...]` (1 to 20 exact uppercase C-codes) reads
   exact stock pools (`privateStockCount`, `overseasStockCount`, `postStockCount`) with account check.
 - jlc_rfq_order_guide reads public Order Guide attrition, min assembly, and recommendation (1 to 5 items).
 - jlc_rfq_read inspects the open Parts Request Quote draft; jlc_rfq_preview computes an exact diff and
   approval digest without editing (`quantity`, optional `target_price` and `lead_days`, `owned_rows`,
-  `remove_rows`); jlc_rfq_history reads past submitted RFQ quotes.
+  `remove_rows`, `clear_rows`) and live-checks every part code against the SMT catalogue in
+  part_status: 'global_sourcing' or missing codes will never resolve in the form, so swap the code,
+  remove the row, or skip the position there, before applying; jlc_rfq_history reads past submitted
+  RFQ quotes.
 - Only after explicit user approval of the preview diff, call jlc_rfq_apply_draft with the exact digest,
-  parts, owned_rows, and remove_rows. Never submit.
+  parts, owned_rows, remove_rows, and clear_rows. Never submit. A stop in the part lookup phase adds
+  a hint naming the row and code that never resolved plus the recovery payloads (remove_rows with an
+  empty code, or clear_rows).
 
 For Global Sourcing and BOM Tool matching:
 - jlc_global_search searches across selected or all distributors (pass `keyword=""` to list providers).
+  Every offer carries route "global_sourcing": its componentCode comes from the Global Sourcing
+  namespace, not JLCPCB's SMT catalogue, so the RFQ form will not resolve it -- verify with jlc_parts
+  or jlc_rfq_preview's part_status before planning such a code into a draft.
 - jlc_bom_tool_read inspects matched and unmatched rows for an open or named BOM Tool file (or lists
   uploaded BOM Tool files when `list_files=True` or no BOM tab is open).
 - jlc_bom_tool_match (only when the user asks) matches a BOM row to a Global Sourcing offer or JLCPCB
@@ -70,11 +78,15 @@ RFQ_INSTRUCTIONS = """\
 Focused JLCPCB Parts Request Quote (RFQ), Global Sourcing, and BOM Tool MCP profile through JLCONE.
 
 Start with jlc_status (and jlc_start if needed). Use jlc_open('order_guide' | 'request_quote' | 'bom_tool')
-to open JLCONE tabs. Search JLCPCB parts with jlc_parts, My Parts Lib pools with jlc_inventory(codes=[...]),
-and Global Sourcing distributors/offers with jlc_global_search (keyword='' lists providers). Read BOM Tool
-files and match buckets with jlc_bom_tool_read and bind rows (with user approval) via jlc_bom_tool_match.
-For RFQ drafts: jlc_rfq_order_guide, jlc_rfq_read, jlc_rfq_preview -> explicit user approval ->
-jlc_rfq_apply_draft (never submits), and jlc_rfq_history for past submissions."""
+to open JLCONE tabs. Search SMT catalogue parts with jlc_parts (the RFQ form only resolves these
+codes); My Parts Lib pools with jlc_inventory(codes=[...]); Global Sourcing distributors and offers
+with jlc_global_search (keyword='' lists providers; every offer carries route "global_sourcing", so
+its code will not resolve in the RFQ form). Read BOM Tool files and match buckets with
+jlc_bom_tool_read and bind rows (with user approval) via jlc_bom_tool_match. For RFQ drafts:
+jlc_rfq_order_guide, jlc_rfq_read, then jlc_rfq_preview, which live-checks every part code against
+the SMT catalogue in part_status ('catalog' is safe; 'global_sourcing' or missing codes will not
+resolve -- swap, remove, or skip them there) -> explicit user approval -> jlc_rfq_apply_draft (never
+submits; a lookup stop names the row, the code and the recovery payloads), and jlc_rfq_history."""
 
 RFQ_PROFILE_TOOLS = frozenset({
     "jlc_status",
@@ -336,24 +348,36 @@ def jlc_rfq_read() -> dict:
 
 @tool(READ, "Preview parts RFQ draft changes")
 def jlc_rfq_preview(parts: list[dict] | None = None, owned_rows: list[dict] | None = None,
-                    remove_rows: list[dict] | None = None) -> dict:
+                    remove_rows: list[dict] | None = None, clear_rows: list[dict] | None = None) -> dict:
     """Preview parts as [{code, quantity, target_price?, lead_days?}] (exact LCSC C-code, positive
     integer quantity, optional positive target_price up to 1000000 and integer lead_days 1..365)
-    and/or remove_rows as [{row, code}] against the open draft. Existing codes are refused unless
-    explicitly declared in owned_rows as [{row, code}] using 1-based rows from jlc_rfq_read; an
-    owned row without a parts entry is kept unchanged, so parts may be a pure delta of new codes.
-    Show the plan to the user; this tool edits nothing."""
-    return rfq.preview(parts, owned_rows, remove_rows)
+    and/or remove_rows as [{row, code}] against the open draft. A remove_rows code may be empty:
+    that targets the row by number alone, which is how an unresolved row (no code cell, left by a
+    stopped apply) is removed. clear_rows as [{row}] blanks an unresolved row in place, making it
+    reusable by the same preview's fill. Existing codes are refused unless explicitly declared in
+    owned_rows as [{row, code}] using 1-based rows from jlc_rfq_read; an owned row without a parts
+    entry is kept unchanged, so parts may be a pure delta of new codes. Every part code is
+    live-checked against JLCPCB's SMT catalogue and reported per position in part_status:
+    'catalog' (the form should resolve it), 'global_sourcing' (a Global Sourcing componentCode:
+    the form will NOT resolve it -- decide: swap the code, remove the row, or skip the position),
+    'not_in_smt_catalog' or 'not_found' (no exact catalogue match: same decision), 'unknown'
+    (check failed, reason attached). Show the plan and the statuses to the user; this tool edits
+    nothing."""
+    return rfq.preview(parts, owned_rows, remove_rows, clear_rows)
 
 
 @tool(CHANGE, "Apply approved parts RFQ draft changes")
 def jlc_rfq_apply_draft(parts: list[dict] | None = None, digest: str = "",
                         owned_rows: list[dict] | None = None,
-                        remove_rows: list[dict] | None = None) -> dict:
-    """After user approval, apply the preview digest with identical parts, ownership, and remove_rows.
-    May leave partial edits if the form changes or lookup fails; inspect the report instead of retrying
-    blindly. Never submits the RFQ. The user reviews and submits manually if they choose."""
-    return rfq.apply_draft(parts, digest, owned_rows, remove_rows)
+                        remove_rows: list[dict] | None = None,
+                        clear_rows: list[dict] | None = None) -> dict:
+    """After user approval, apply the preview digest with identical parts, ownership, remove_rows,
+    and clear_rows. May leave partial edits if the form changes or lookup fails; a stop in the
+    part lookup phase adds a hint naming the exact row and code that never resolved plus the
+    recovery payloads (remove_rows with an empty code, or clear_rows) -- inspect the report
+    instead of retrying blindly. Never submits the RFQ. The user reviews and submits manually if
+    they choose."""
+    return rfq.apply_draft(parts, digest, owned_rows, remove_rows, clear_rows)
 
 
 @tool(READ, "Read parts RFQ submission history")
@@ -368,7 +392,12 @@ def jlc_global_search(keyword: str = "", providers: list[str] | None = None, lim
                       page: int = 1) -> dict:
     """Search JLCPCB Global Sourcing across selected provider IDs (or all available providers when
     omitted), with 1-based `page` pagination (`limit` 1 to 50). Pass `keyword=""` to list all
-    available distributors without searching. Returns {total, page, page_size, total_pages, providers, parts}."""
+    available distributors without searching. Returns {total, page, page_size, total_pages, providers, parts};
+    each offer carries `route` ("global_sourcing": its componentCode comes from the Global Sourcing
+    namespace, NOT JLCPCB's SMT catalogue), provider `stock`, sourcing and price details. The Parts
+    Request Quote form resolves only SMT catalogue codes, so an offer's code may be unfillable in an
+    RFQ draft: verify it with jlc_parts, or read jlc_rfq_preview's part_status, before planning such
+    a code into a draft."""
     return rfq_global.search_global(None, keyword, providers_list=providers, limit=limit, page=page)
 
 

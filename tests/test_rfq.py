@@ -105,14 +105,20 @@ class FakeCdp:
         if action == 'add':
             self.rows.append(row())
         elif action == 'mpn':
-            assert self.rows[i] == row()
-            self.rows[i]['mpn'] = value
-            if self.lookup == 'selector':
-                self.error = 'RFQ has an open selector or dialog'
-            elif self.lookup == 'expanded':
-                self.expanded_open = True
+            if value == '':
+                # clear_rows: wiping an unresolved row's free text back to the blank state;
+                # an empty blur never fires the site's part lookup
+                assert not self.rows[i]['code'], 'only an unresolved row can be cleared'
+                self.rows[i]['mpn'] = ''
             else:
-                self.pending = (i, self.lookup or value)
+                assert self.rows[i] == row()
+                self.rows[i]['mpn'] = value
+                if self.lookup == 'selector':
+                    self.error = 'RFQ has an open selector or dialog'
+                elif self.lookup == 'expanded':
+                    self.expanded_open = True
+                else:
+                    self.pending = (i, self.lookup or value)
         elif action == 'quantity':
             assert self.rows[i]['code']
             if not self.drop_quantity:
@@ -141,6 +147,9 @@ class TestRfq(unittest.TestCase):
         self.targets = self.mock_patch('targets', [self.tab], target=jlc_app)
         self.Cdp = self.mock_patch('Cdp', self.cdp)
         self.app_Cdp = self.mock_patch('Cdp', self.cdp, target=jlc_app)
+        # The live catalogue check has its own tests (tests/test_rfq_preview_validation.py);
+        # these form tests stay offline and deterministic.
+        self.mock_patch('_part_statuses', [])
 
     def mock_patch(self, name, value, target=None):
         patcher = patch.object(target or rfq, name, return_value=value)

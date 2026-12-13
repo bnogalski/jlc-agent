@@ -27,6 +27,21 @@ class ToolsTest(unittest.TestCase):
             self.assertTrue((tool.description or "").strip(), name)
             self.assertIsNotNone(tool.annotations, name)
 
+    def test_descriptions_document_the_catalogue_route_contract(self):
+        # E2E 2026-12-13: the model had no way to learn from the tools themselves that a
+        # jlc_global_search code is a Global Sourcing componentCode the RFQ form cannot resolve.
+        # The descriptions now carry that warning and the preview's part_status signal.
+        search = self.tools["jlc_global_search"].description or ""
+        self.assertIn("route", search)
+        self.assertIn("SMT catalogue", search)
+        preview = self.tools["jlc_rfq_preview"].description or ""
+        self.assertIn("part_status", preview)
+        self.assertIn("global_sourcing", preview)
+        self.assertIn("clear_rows", preview)
+        apply_tool = self.tools["jlc_rfq_apply_draft"].description or ""
+        self.assertIn("hint", apply_tool)
+        self.assertIn("clear_rows", apply_tool)
+
     def hints(self, name):
         # as the client receives them; mcp 1.x names the fields in camelCase, 2.x in snake_case
         annotations = self.tools[name].annotations
@@ -136,8 +151,8 @@ class RfqPrimitivesMcpTest(unittest.TestCase):
             "jlc_inventory": ({"search", "limit", "codes"}, [], True),
             "jlc_rfq_order_guide": ({"items"}, ["items"], True),
             "jlc_rfq_read": (set(), [], True),
-            "jlc_rfq_preview": ({"parts", "owned_rows", "remove_rows"}, [], True),
-            "jlc_rfq_apply_draft": ({"parts", "digest", "owned_rows", "remove_rows"}, [], False),
+            "jlc_rfq_preview": ({"parts", "owned_rows", "remove_rows", "clear_rows"}, [], True),
+            "jlc_rfq_apply_draft": ({"parts", "digest", "owned_rows", "remove_rows", "clear_rows"}, [], False),
             "jlc_rfq_history": ({"limit", "page", "search"}, [], True),
             "jlc_global_search": ({"keyword", "providers", "limit", "page"}, [], True),
             "jlc_bom_tool_read": ({"bom_id", "boards", "only_unmatched", "list_files", "limit", "page"}, [], True),
@@ -263,10 +278,10 @@ class RfqPrimitivesMcpTest(unittest.TestCase):
             self.assertEqual(mcp_server.jlc_open("request_quote"), open_result)
             open_fn.assert_called_once_with("request_quote", wait_ready=True)
             self.assertEqual(mcp_server.jlc_rfq_preview(remove_rows=removals), {"digest": "a" * 64})
-            preview_fn.assert_called_once_with(None, None, removals)
+            preview_fn.assert_called_once_with(None, None, removals, None)
             self.assertEqual(mcp_server.jlc_rfq_apply_draft(digest="a" * 64, remove_rows=removals),
                              {"status": "applied"})
-            apply_fn.assert_called_once_with(None, "a" * 64, None, removals)
+            apply_fn.assert_called_once_with(None, "a" * 64, None, removals, None)
             self.assertEqual(mcp_server.jlc_rfq_history(limit=10, page=2, search="C123"), history_result)
             history_fn.assert_called_once_with(None, limit=10, page=2, search="C123")
 

@@ -189,7 +189,11 @@ def search_global(
     limit: int = 10,
     page: int = 1,
 ) -> dict:
-    """Search JLCPCB Global Sourcing across selected or all providers, or list providers when keyword is empty."""
+    """Search JLCPCB Global Sourcing across selected or all providers, or list providers when keyword is empty.
+
+    Every offer carries route 'global_sourcing': its componentCode comes from the Global Sourcing
+    namespace, not JLCPCB's SMT catalogue, so the Parts Request Quote form will not resolve it.
+    """
     cleaned_keyword, cleaned_providers = _validate_search_global(keyword, providers_list, limit, page)
     if jlc is None:
         with Session() as live:
@@ -228,10 +232,14 @@ def search_global(
             if not isinstance(offer, dict):
                 continue
             offers.append({
+                # route names the namespace `code` belongs to: a Global Sourcing componentCode
+                # is NOT a JLCPCB SMT catalogue entry, so the RFQ form cannot resolve it
+                # (E2E 2026-12-13: C36672940 looked like a normal code and hung the form's lookup).
                 "provider": offer.get("provider"),
                 "provider_part": offer.get("productCodeProvider"),
                 "source_part_id": offer.get("sourcePartId"),
                 "code": offer.get("componentCode"),
+                "route": "global_sourcing",
                 "mpn": offer.get("productCodeManufacturer"),
                 "maker": offer.get("productGradePlateName"),
                 "stock": offer.get("stock"),

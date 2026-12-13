@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 
-from .app import Cdp, JlcError, SITE, devtools_up, find_tabs, open_tab
+from .app import Cdp, JlcError, SITE, Session, devtools_up, find_tabs, open_tab
 
 URL = SITE + "/parts/request-quote"
 ORDER_GUIDE_URL = SITE + "/parts/componentSearch"
@@ -274,7 +274,8 @@ def _lead_days(code: str, value) -> int | None:
 
 
 def _inputs(parts: list[dict] | None, owned_rows: list[dict] | None,
-            remove_rows: list[dict] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
+            remove_rows: list[dict] | None = None,
+            clear_rows: list[dict] | None = None) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     if parts is None:
         raw_parts = []
     elif isinstance(parts, list):
@@ -287,8 +288,14 @@ def _inputs(parts: list[dict] | None, owned_rows: list[dict] | None,
         removals = remove_rows
     else:
         raise JlcError("remove_rows must be a list of {row, code}.")
-    if not raw_parts and not removals:
-        raise JlcError("RFQ requires a nonempty list of parts or remove_rows.")
+    if clear_rows is None:
+        clears = []
+    elif isinstance(clear_rows, list):
+        clears = clear_rows
+    else:
+        raise JlcError("clear_rows must be a list of {row}.")
+    if not raw_parts and not removals and not clears:
+        raise JlcError("RFQ requires a nonempty list of parts, remove_rows, or clear_rows.")
     if len(raw_parts) > MAX_ROWS:
         raise JlcError(f"An RFQ draft supports at most {MAX_ROWS} rows.")
     seen = set()
@@ -328,55 +335,110 @@ def _inputs(parts: list[dict] | None, owned_rows: list[dict] | None,
     remove_row_nums = set()
     remove_codes = set()
     for item in removals:
-        if (not isinstance(item, dict) or set(item) != {"row", "code"} or not _code(item["code"])
+        # The code may be empty: an unresolved row has no code cell, so the row number is its
+        # only address (E2E 2026-12-13: remove_rows could not even express "drop that row").
+        if (not isinstance(item, dict) or set(item) != {"row", "code"} or not isinstance(item["code"], str)
+                or (item["code"] and not _code(item["code"]))
                 or type(item["row"]) is not int or item["row"] < 1):
-            raise JlcError("Each remove_rows entry needs a positive 1-based row number and an exact uppercase C-code.")
+            raise JlcError("Each remove_rows entry needs a positive 1-based row number and an exact "
+                           "uppercase C-code; an empty code targets the row by number alone.")
         if item["row"] in remove_row_nums:
             raise JlcError(f"Duplicate remove_rows row {item['row']}.")
-        if item["code"] in remove_codes:
+        if item["code"] and item["code"] in remove_codes:
             raise JlcError(f"Duplicate remove_rows code {item['code']}.")
         if item["row"] in listed:
             raise JlcError(f"RFQ row {item['row']} cannot be in both owned_rows and remove_rows.")
-        if item["code"] in seen:
+        if item["code"] and item["code"] in seen:
             raise JlcError(f"RFQ code {item['code']} cannot be in both parts and remove_rows.")
         remove_row_nums.add(item["row"])
-        remove_codes.add(item["code"])
-    return normalized_parts, owned, removals
+        if item["code"]:
+            remove_codes.add(item["code"])
+    cleared = set()
+    for item in clears:
+        if (not isinstance(item, dict) or set(item) != {"row"}
+                or type(item["row"]) is not int or item["row"] < 1):
+            raise JlcError("Each clear_rows entry needs a positive 1-based row number.")
+        if item["row"] in remove_row_nums:
+            raise JlcError(f"RFQ row {item['row']} cannot be in both remove_rows and clear_rows.")
+        if item["row"] in listed:
+            raise JlcError(f"RFQ row {item['row']} cannot be in both owned_rows and clear_rows.")
+        if item["row"] in cleared:
+            raise JlcError(f"Duplicate clear_rows row {item['row']}.")
+        cleared.add(item["row"])
+    return normalized_parts, owned, removals, clears
 
 
-def _plan(state: dict, parts: list[dict], owned: list[dict], removals: list[dict] | None = None) -> dict:
+def _plan(state: dict, parts: list[dict], owned: list[dict], removals: list[dict] | None = None,
+          clears: list[dict] | None = None) -> dict:
     removals = removals or []
+    clears = clears or []
     rows = state["rows"]
+    removal_rows = {item["row"] for item in removals}
+    clear_set = {item["row"] for item in clears}
     codes = {}
     blanks = []
     for i, row in enumerate(rows, 1):
         code = row["code"]
-        if _blank(row):
+        if i in clear_set:
+            # Clearing is the in-place recovery for an unresolved row: it must have free text
+            # to lose, and after the clear the row is blank, so it joins the reusable blanks.
+            if _blank(row):
+                raise JlcError(f"RFQ row {i} is already blank; clear_rows has nothing to clear.")
+            if _code(code):
+                raise JlcError(f"RFQ row {i} is resolved to {code}; clear_rows only resets unresolved "
+                               f"rows -- remove_rows can drop it, owned_rows can keep it.")
             blanks.append(i)
-        elif not _code(code) or (_code(row["mpn"]) and row["mpn"] != code):
-            raise JlcError(f"RFQ row {i} is unresolved or has an unsupported code: {code!r}.")
-        elif code in codes:
+            continue
+        if _blank(row):
+            if i not in removal_rows:
+                blanks.append(i)  # a blank row being removed is not a fill target
+            continue
+        if i in removal_rows and not (_code(code) and not (_code(row["mpn"]) and row["mpn"] != code)):
+            # An unresolved or free-text row declared for removal: the removal is its cleanup,
+            # so the scan does not gate on it (E2E 2026-12-13: this raise bricked every
+            # recovery preview, including removal-only ones).
+            continue
+        if not _code(code) or (_code(row["mpn"]) and row["mpn"] != code):
+            raise JlcError(f"RFQ row {i} is unresolved or has an unsupported code: {code!r}. "
+                           f"Declare the row in remove_rows (an empty code targets it by number) "
+                           f"or clear_rows (blanks it for a replacement code) to keep the draft "
+                           f"plannable.")
+        if code in codes:
             raise JlcError(f"Duplicate existing RFQ code {code} in rows {codes[code]} and {i}.")
-        elif row["quantity"] is None:
+        if row["quantity"] is None:
             raise JlcError(f"Unsupported RFQ layout: resolved row {i} has no quantity field.")
-        else:
-            codes[code] = i
+        codes[code] = i
     ownership = {item["row"]: item["code"] for item in owned}
     for i, code in ownership.items():
         if codes.get(code) != i:
             raise JlcError(f"Declared owned RFQ row {i} does not contain exact code {code}.")
     for item in removals:
         i, code = item["row"], item["code"]
-        if codes.get(code) != i:
-            raise JlcError(f"Declared remove_rows row {i} does not contain exact code {code}.")
+        if not 1 <= i <= len(rows):
+            raise JlcError(f"Declared remove_rows row {i} is outside the form's {len(rows)} rows.")
+        if not code:
+            continue  # an empty code addresses the row by number alone, whatever it holds
+        if codes.get(code) == i:
+            continue
+        if not rows[i - 1]["code"] and rows[i - 1]["mpn"] == code:
+            continue  # the unresolved row still shows the typed code as free text (E2E #69 shape)
+        raise JlcError(f"Declared remove_rows row {i} does not contain exact code {code}.")
+    for item in clears:
+        if not 1 <= item["row"] <= len(rows):
+            raise JlcError(f"Declared clear_rows row {item['row']} is outside the form's {len(rows)} rows.")
     steps = []
+    for item in sorted(clears, key=lambda entry: entry["row"]):
+        i = item["row"]
+        steps.append({"code": rows[i - 1]["mpn"], "row": i, "action": "clear",
+                      "previous_quantity": rows[i - 1]["quantity"]})
     last = len(rows)
     for part in parts:
         code, qty = part["code"], part["quantity"]
         tp = part.get("target_price")
         ld = part.get("lead_days")
-        if code in codes:
-            i = codes[code]
+        existing = codes.get(code)
+        if existing is not None and existing not in removal_rows:
+            i = existing
             if ownership.get(i) != code:
                 raise JlcError(f"RFQ code {code} already exists in row {i}; caller did not declare it owned.")
             existing_row = rows[i - 1]
@@ -408,6 +470,8 @@ def _plan(state: dict, parts: list[dict], owned: list[dict], removals: list[dict
     preview = {"fingerprint": _digest(state), "parts": parts, "owned_rows": owned, "steps": steps}
     if removals:
         preview["remove_rows"] = removals
+    if clears:
+        preview["clear_rows"] = clears
     return dict(preview, digest=_digest(dict(preview, version=1)))
 
 
@@ -421,11 +485,77 @@ def read() -> dict:
         return _public(draft.snapshot())
 
 
+def _catalog_status(jlc: Session, code: str) -> dict:
+    """One part code's route, from the exact live calls jlc_parts and jlc_global_search make.
+
+    The RFQ form resolves only codes that exist in JLCPCB's SMT catalogue -- the same index
+    jlc_parts searches. A Global Sourcing componentCode (what jlc_global_search returns in
+    offer.code) has no guaranteed catalogue entry, so the form's own lookup never answers for
+    it (E2E 2026-12-13: row 25 waited the full 45 s for C36672940).
+    """
+    from .account import parts as catalogue_search
+    from .rfq_global import search_global
+    page = catalogue_search(jlc, code, 5)
+    if any(item.get("code") == code for item in page["parts"]):
+        return {"code": code, "status": "catalog"}
+    offers = search_global(jlc, code, limit=5).get("parts") or []
+    providers = sorted({offer.get("provider") for entry in offers
+                        for offer in (entry.get("offers") or [])
+                        if offer.get("code") == code})
+    if providers:
+        return {"code": code, "status": "global_sourcing", "providers": providers}
+    if page["total"]:
+        return {"code": code, "status": "not_in_smt_catalog"}
+    return {"code": code, "status": "not_found"}
+
+
+def _part_statuses(parts: list[dict]) -> list[dict]:
+    """Per-part catalogue resolution signals, aligned with parts' positions.
+
+    Advisory only: the plan never depends on these, a risky status is never a gate -- the
+    model (and the user approving the preview) decide what to do with a code the form cannot
+    resolve. A failed check is reported as status 'unknown' with the reason, never guessed.
+    """
+    if not parts:
+        return []
+    ordered = list(dict.fromkeys(part["code"] for part in parts))
+    statuses: dict[str, dict] = {}
+    try:
+        with Session() as jlc:
+            for code in ordered:
+                try:
+                    statuses[code] = _catalog_status(jlc, code)
+                except JlcError as error:
+                    statuses[code] = {"code": code, "status": "unknown", "reason": str(error)}
+    except (JlcError, OSError) as error:
+        reason = str(error) or type(error).__name__
+        for code in ordered:
+            statuses[code] = {"code": code, "status": "unknown", "reason": reason}
+    return [statuses[part["code"]] for part in parts]
+
+
+def _recovery_hint(step: dict) -> str:
+    """The actionable message for a part the form's own lookup never resolved."""
+    code, row = step["code"], step["row"]
+    return (f"Row {row} never resolved code {code}: the RFQ form only fills codes that exist in "
+            f"JLCPCB's SMT catalogue (the index jlc_parts searches), and {code} has no exact match "
+            f"there -- Global Sourcing componentCodes (jlc_global_search offers) never resolve. "
+            f"The row now holds unresolved free text that blocks every later preview until it is "
+            f"addressed. Recover with remove_rows=[{{row: {row}, code: ''}}] (drop the row), "
+            f"clear_rows=[{{row: {row}}}] followed by a catalogue code (swap it), or a removal plus "
+            f"dropping the part from parts (skip the position); then re-run jlc_rfq_preview, whose "
+            f"part_status flags such codes before an apply.")
+
+
 def preview(parts: list[dict] | None = None, owned_rows: list[dict] | None = None,
-            remove_rows: list[dict] | None = None) -> dict:
-    parts, owned, removals = _inputs(parts, owned_rows, remove_rows)
+            remove_rows: list[dict] | None = None, clear_rows: list[dict] | None = None) -> dict:
+    parts, owned, removals, clears = _inputs(parts, owned_rows, remove_rows, clear_rows)
+    statuses = _part_statuses(parts)
     with _draft() as draft:
-        return _plan(draft.snapshot(), parts, owned, removals)
+        plan = _plan(draft.snapshot(), parts, owned, removals, clears)
+    # part_status is advisory and deliberately outside the digest: live statuses may change
+    # between the preview and the apply without invalidating the approved plan.
+    return dict(plan, part_status=statuses)
 
 
 def _verify(draft: Draft, before: dict, index: int, code: str, phase: str, expected_value: str) -> dict | None:
@@ -455,6 +585,14 @@ def _verify(draft: Draft, before: dict, index: int, code: str, phase: str, expec
         if row["code"] and row["code"] != code:
             raise JlcError(f"RFQ lookup for {code} showed {row['code']!r} in row {index + 1}.")
         return after if row["code"] == code and row["quantity"] is not None else None
+    if phase == "clear":
+        # clear_rows: the free text leaves the MPN input and the row returns to the blank state,
+        # so the plan (and a later fill_empty) can treat it as a fresh empty row.
+        if any(row[k] != previous[k] for k in FIELDS if k != "mpn"):
+            raise JlcError(f"RFQ clear of row {index + 1} changed another field.")
+        if row["mpn"] != "":
+            raise JlcError(f"RFQ row {index + 1} still shows mpn {row['mpn']!r} after clearing.")
+        return after if _blank(row) else None
     if phase in ("quantity", "target_price", "lead_days"):
         if any(row[k] != previous[k] for k in FIELDS if k != phase):
             raise JlcError(f"RFQ {phase} edit changed another field in row {index + 1}.")
@@ -512,7 +650,7 @@ def _late_drift_is_reassertable(before: dict, after: dict, steps: list[dict]) ->
     if len(old) != len(new):
         return False
     tolerated = {step["code"]: {"mpn"} | _desired_fields(step)
-                 for step in steps if step["action"] != "remove"}
+                 for step in steps if step["action"] not in ("remove", "clear")}
     for previous, current in zip(old, new):
         if previous["code"] != current["code"]:
             return False
@@ -536,7 +674,7 @@ def _draft_mismatches(state: dict, steps: list[dict]) -> list[tuple[int, str, st
             index[row["code"]] = i
     expected = {}
     for step in steps:
-        if step["action"] != "remove":
+        if step["action"] not in ("remove", "clear"):
             values = {"quantity": str(step["quantity"])}
             if "target_price" in step:
                 values["target_price"] = step["target_price"]
@@ -592,15 +730,15 @@ def _final_sweep(draft: Draft, state: dict, steps: list[dict]) -> dict:
 
 
 def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: list[dict] | None = None,
-                remove_rows: list[dict] | None = None) -> dict:
+                remove_rows: list[dict] | None = None, clear_rows: list[dict] | None = None) -> dict:
     """Edit the approved draft without submitting it."""
-    parts, owned, removals = _inputs(parts, owned_rows, remove_rows)
+    parts, owned, removals, clears = _inputs(parts, owned_rows, remove_rows, clear_rows)
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise JlcError("An exact RFQ preview digest is required.")
     with _draft() as draft:
         state = draft.snapshot()
         try:
-            plan = _plan(state, parts, owned, removals)
+            plan = _plan(state, parts, owned, removals, clears)
         except JlcError as error:
             raise JlcError(f"RFQ preview no longer applies: {error} No draft edits made.") from None
         if plan["digest"] != digest:
@@ -613,6 +751,15 @@ def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: l
             for step in plan["steps"]:
                 code, i = step["code"], step["row"] - 1
                 action = step["action"]
+                if action == "clear":
+                    # clear_rows: wipe the unresolved free text so the row returns to blank.
+                    phase = "clear unresolved row"
+                    last_edit = dict(step, phase=phase)
+                    draft.edit("mpn", state, i, "")
+                    state = draft.wait(lambda: _verify(draft, state, i, code, "clear", ""),
+                                       f"row {i + 1} to return to blank")
+                    verified.append(step)
+                    continue
                 if action == "remove":
                     if len(state["rows"]) == 1:
                         phase = "add blank row before remove"
@@ -679,6 +826,10 @@ def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: l
                       "last_edit_attempt": last_edit, "error": str(error) if isinstance(error, JlcError) else
                       f"RFQ operation failed ({type(error).__name__}); inspect the open draft manually.",
                       "submitted": False}
+            if phase == "part lookup" and step is not None:
+                # The stop an unresolved code causes is recoverable; say exactly how (E2E
+                # 2026-12-13: the model had to guess, and every guess was rejected).
+                report["hint"] = _recovery_hint(step)
             try:
                 observed = draft.snapshot()
                 if all(observed[k] == state[k] for k in ("target", "account", "document")):

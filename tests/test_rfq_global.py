@@ -127,6 +127,7 @@ class GlobalSearchTest(unittest.TestCase):
         self.assertEqual(dk["provider_part"], "497-STM32G0B1CBT6-ND")
         self.assertIsNone(dk["source_part_id"])
         self.assertIsNone(dk["code"])
+        self.assertEqual(dk["route"], "global_sourcing")
         self.assertEqual(dk["packaging"], ["Tray"])
         self.assertEqual(dk["price_tiers"], [
             {"min_qty": 1, "max_qty": 9, "price": 2.45},
@@ -135,6 +136,8 @@ class GlobalSearchTest(unittest.TestCase):
         lcsc = part["offers"][1]
         self.assertEqual(lcsc["source_part_id"], "sp-99")
         self.assertEqual(lcsc["code"], "C9900167682")
+        self.assertEqual(lcsc["route"], "global_sourcing")
+        self.assertEqual(lcsc["stock"], 500)
         self.assertEqual(lcsc["packaging"], [])
         self.assertEqual(lcsc["price_tiers"], [])
 
@@ -152,6 +155,38 @@ class GlobalSearchTest(unittest.TestCase):
                 },
             ),
         )
+
+    def test_search_offers_carry_the_global_sourcing_route(self):
+        # E2E 2026-12-13: C36672940 came back from jlc_global_search with no signal that its
+        # componentCode belongs to the Global Sourcing namespace, which the RFQ form cannot
+        # resolve (it only fills SMT catalogue codes). Every offer now says where its code lives.
+        jlc = MagicMock()
+        jlc.api.side_effect = [
+            [{"itemValue": "ti_ovs", "itemName": "TI"}],
+            {"totalRow": 1, "currentPage": 1, "totalPage": 1, "shopComponentSearchVoList": [
+                {
+                    "componentModelEn": "SN74LV4T08BQAR",
+                    "productGradePlateName": "Texas Instruments",
+                    "encapsulationModel": "SOT-23-5",
+                    "productDesc": "single buffer gate",
+                    "shopComponentDetailsVos": [
+                        {"provider": "ti_ovs", "productCodeProvider": "SN74LV4T08BQAR",
+                         "sourcePartId": "sp-1", "componentCode": "C36672940",
+                         "productCodeManufacturer": "SN74LV4T08BQAR", "stock": 3000},
+                        {"provider": "mouser", "productCodeProvider": "595-SN74LV4T08BQAR",
+                         "sourcePartId": None, "componentCode": None,
+                         "productCodeManufacturer": "SN74LV4T08BQAR", "stock": 0},
+                    ],
+                },
+            ]},
+        ]
+        result = rfq_global.search_global(jlc, "SN74LV4T08BQAR", limit=4)
+        offers = result["parts"][0]["offers"]
+        self.assertEqual([o["route"] for o in offers], ["global_sourcing", "global_sourcing"])
+        self.assertEqual(offers[0]["code"], "C36672940")
+        self.assertEqual(offers[0]["stock"], 3000)
+        self.assertEqual(offers[1]["code"], None)
+        self.assertEqual(offers[1]["stock"], 0)
 
     def test_search_global_explicit_providers_skips_provider_fetch(self):
         jlc = MagicMock()
