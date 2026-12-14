@@ -232,6 +232,19 @@ def parts(jlc: Session | None, keyword: str, limit: int = 10, *, page: int = 1) 
         reel_qty = item.get("encapsulationNumber")
         if type(reel_qty) is not int:
             reel_qty = None
+        # Purchase-quantity fields under the catalogue's own names (live 2026-12-14): the SMT
+        # catalogue reply sends minPurchaseNum, preMinPurchaseNum, leastPatchNumber,
+        # encapsulationNumber and lossNumber; shopMinPurchaseNum/shopMaxPurchaseNum are the
+        # BOM-tool names of the same pair, absent from catalogue replies so far. An int is
+        # kept as-is -- 0 is a value -- while null, absent and non-int mean no data (None).
+
+        def raw_int(field: str) -> int | None:
+            value = item.get(field)
+            return value if type(value) is int else None
+
+        purchase_fields = {field: raw_int(field) for field in (
+            "minPurchaseNum", "preMinPurchaseNum", "leastPatchNumber", "encapsulationNumber",
+            "lossNumber", "shopMinPurchaseNum", "shopMaxPurchaseNum")}
         price_tiers = [
             {
                 "min_qty": tier.get("startNumber") if type(tier.get("startNumber")) is int else None,
@@ -256,6 +269,7 @@ def parts(jlc: Session | None, keyword: str, limit: int = 10, *, page: int = 1) 
                       "stock": stock, "unit_price": prices[0].get("productPrice") if prices else None,
                       "description": item.get("describe"),
                       "min_order": min_order, "reel_qty": reel_qty,
+                      **purchase_fields,
                       "price_tiers": price_tiers, "attributes": attributes})
     return {
         "total": total,

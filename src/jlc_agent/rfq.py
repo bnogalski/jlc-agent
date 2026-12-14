@@ -496,19 +496,68 @@ def read() -> dict:
         return _public(draft.snapshot())
 
 
-def _catalog_status(jlc: Session, code: str) -> dict:
+def _purchase_info(item: dict, quantity: int | None) -> dict | None:
+    """Advisory purchase-quantity signals for one catalogue hit; never a gate.
+
+    minPurchaseNum is the catalogue's confirmed minimum purchase quantity -- the purchase
+    start point -- so a planned quantity below it gets a warning. leastPatchNumber is an
+    unconfirmed purchase-multiple signal whose step start is unknown: it is reported as a
+    value only (0 included, since zero is a value, not an absence), never checked against
+    the quantity, never rounded. encapsulationNumber is the packaging (reel) size -- a reel
+    is not a step. No field, no signal; nothing is guessed. (Live 2026-12-14 read-only
+    check: C3656896 92/5/5000, C2675529 31/5/3000, C2862344 27/0/250.)
+    """
+    def raw_int(field: str) -> int | None:
+        value = item.get(field)
+        return value if type(value) is int else None
+
+    min_purchase = raw_int("minPurchaseNum")
+    least_patch = raw_int("leastPatchNumber")
+    reel_qty = raw_int("encapsulationNumber")
+    if min_purchase is None and least_patch is None and reel_qty is None:
+        return None
+    info: dict = {}
+    if min_purchase is not None:
+        info["min_purchase"] = min_purchase
+        if quantity is not None and quantity < min_purchase:
+            info["warnings"] = [f"quantity {quantity} is below the confirmed minimum "
+                                f"purchase quantity {min_purchase}"]
+    if least_patch is not None:
+        info["least_patch"] = least_patch
+        if least_patch > 0:
+            info.setdefault("notes", []).append(
+                f"least_patch {least_patch} is an unconfirmed purchase-multiple signal: the "
+                f"step's starting point is unknown, so it is reported only, never enforced "
+                f"and never rounded")
+    if reel_qty is not None:
+        info["reel_qty"] = reel_qty
+        info.setdefault("notes", []).append(
+            f"reel_qty {reel_qty} is the packaging (reel) size, not a step")
+    return info
+
+
+def _catalog_status(jlc: Session, code: str, quantity: int | None = None) -> dict:
     """One part code's route, from the exact live calls jlc_parts and jlc_global_search make.
 
     The RFQ form resolves only codes that exist in JLCPCB's SMT catalogue -- the same index
     jlc_parts searches. A Global Sourcing componentCode (what jlc_global_search returns in
     offer.code) has no guaranteed catalogue entry, so the form's own lookup never answers for
     it (E2E 2026-12-13: row 25 waited the full 45 s for C36672940).
+
+    A catalogue hit already carries the part's purchase-quantity fields, so a known
+    `quantity` adds the part's advisory purchase signals (confirmed MOQ warning, the
+    unconfirmed multiple, the reel size) from this very lookup -- no extra call.
     """
     from .account import parts as catalogue_search
     from .rfq_global import search_global
     page = catalogue_search(jlc, code, 5)
-    if any(item.get("code") == code for item in page["parts"]):
-        return {"code": code, "status": "catalog"}
+    match = next((entry for entry in page["parts"] if entry.get("code") == code), None)
+    if match is not None:
+        result = {"code": code, "status": "catalog"}
+        purchase = _purchase_info(match, quantity)
+        if purchase is not None:
+            result["purchase"] = purchase
+        return result
     offers = search_global(jlc, code, limit=5).get("parts") or []
     providers = sorted({offer.get("provider") for entry in offers
                         for offer in (entry.get("offers") or [])
@@ -526,16 +575,22 @@ def _part_statuses(parts: list[dict]) -> list[dict]:
     Advisory only: the plan never depends on these, a risky status is never a gate -- the
     model (and the user approving the preview) decide what to do with a code the form cannot
     resolve. A failed check is reported as status 'unknown' with the reason, never guessed.
+    A catalogue hit also carries its advisory purchase signals, computed from the same
+    lookup against the part's quantity (a code checked without a quantity -- the stop-route
+    shape -- reports the fields but never a below-MOQ warning, which would be a guess).
     """
     if not parts:
         return []
     ordered = list(dict.fromkeys(part["code"] for part in parts))
+    quantities: dict[str, int | None] = {}
+    for part in parts:
+        quantities.setdefault(part["code"], part.get("quantity"))
     statuses: dict[str, dict] = {}
     try:
         with Session() as jlc:
             for code in ordered:
                 try:
-                    statuses[code] = _catalog_status(jlc, code)
+                    statuses[code] = _catalog_status(jlc, code, quantity=quantities.get(code))
                 except JlcError as error:
                     statuses[code] = {"code": code, "status": "unknown", "reason": str(error)}
     except (JlcError, OSError) as error:

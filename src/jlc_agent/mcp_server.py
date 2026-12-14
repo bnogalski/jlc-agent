@@ -54,7 +54,11 @@ For Parts Request Quote (RFQ):
   approval digest without editing (`quantity`, optional `target_price` and `lead_days`, `owned_rows`,
   `remove_rows`, `clear_rows`) and live-checks every part code against the SMT catalogue in
   part_status: 'global_sourcing' or missing codes will never resolve in the form, so swap the code,
-  remove the row, or skip the position there, before applying; jlc_rfq_history reads past submitted
+  remove the row, or skip the position there, before applying; a catalogue hit also reports advisory
+  purchase signals per code: min_purchase warns when the planned quantity is below the catalogue's
+  confirmed minimum purchase quantity, least_patch is an unconfirmed purchase-multiple signal (its
+  step start is unknown; 0 means no multiple) and reel_qty is the packaging (reel) size, not a step --
+  signals, never gates, and never in the digest; jlc_rfq_history reads past submitted
   RFQ quotes.
 - Only after explicit user approval of the preview diff, call jlc_rfq_apply_draft with the exact digest,
   parts, owned_rows, remove_rows, and clear_rows. Never submit. A part lookup that times out gets one
@@ -306,7 +310,12 @@ def jlc_alerts_log(limit: int = 50) -> list[str]:
 def jlc_parts(keyword: str, limit: int = 10, page: int = 1) -> dict:
     """Search JLC's assembly parts library by keyword or part number: LCSC code (C...), model, package,
     maker, basic or extended library, stock, unit price, price tiers, min_order, reel_qty, and
-    attributes. Supports 1-based `page` pagination and returns {total, page, page_size, total_pages, parts}.
+    attributes, plus the catalogue's own purchase-quantity fields: minPurchaseNum (the minimum
+    purchase quantity, i.e. the purchase start point), preMinPurchaseNum, leastPatchNumber (an
+    unconfirmed purchase-multiple signal; 0 means no multiple), encapsulationNumber (the
+    packaging/reel size), lossNumber, and shopMinPurchaseNum/shopMaxPurchaseNumber. An int is kept
+    as-is -- 0 is a value -- while null or absent means the catalogue sent no data. Supports 1-based
+    `page` pagination and returns {total, page, page_size, total_pages, parts}.
     Prefer basic parts: each extended part type adds a feeder fee to an assembly order."""
     return account.parts(None, keyword, limit, page=page)
 
@@ -399,8 +408,13 @@ def jlc_rfq_preview(parts: list[dict] | None = None, owned_rows: list[dict] | No
     'catalog' (the form should resolve it), 'global_sourcing' (a Global Sourcing componentCode:
     the form will NOT resolve it -- decide: swap the code, remove the row, or skip the position),
     'not_in_smt_catalog' or 'not_found' (no exact catalogue match: same decision), 'unknown'
-    (check failed, reason attached). Show the plan and the statuses to the user; this tool edits
-    nothing."""
+    (check failed, reason attached). A catalogue hit also carries advisory purchase signals in
+    its part_status 'purchase' dict: min_purchase (the catalogue's confirmed minimum purchase
+    quantity -- the purchase start point; a warning appears when the planned quantity is below
+    it), least_patch (an unconfirmed purchase-multiple signal whose step start is unknown:
+    reported only, never a verdict, never rounded; 0 means no multiple) and reel_qty (the
+    packaging/reel size, not a step). The signals are advisory and never gate the plan or enter
+    the digest. Show the plan and the statuses to the user; this tool edits nothing."""
     return rfq.preview(parts, owned_rows, remove_rows, clear_rows)
 
 

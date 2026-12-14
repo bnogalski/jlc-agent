@@ -176,6 +176,47 @@ class PartsTest(unittest.TestCase):
         self.assertEqual(second["price_tiers"], [])
         self.assertEqual(second["attributes"], {})
 
+    def test_parts_exposes_the_raw_purchase_fields_and_keeps_zero(self):
+        # Live 2026-12-14 (read-only): the SMT catalogue reply carries minPurchaseNum,
+        # preMinPurchaseNum, leastPatchNumber, encapsulationNumber and lossNumber, while
+        # shopMinPurchaseNum/shopMaxPurchaseNum are the BOM-tool names of the same pair.
+        # Zero is a value; null or a non-int is an absence, never guessed.
+        data = {"componentPageInfo": {"total": 2, "list": [
+            {
+                "componentCode": "C3656896",
+                "componentModelEn": "XS3A1T5157GSH",
+                "componentSpecificationEn": "XSON-6(1x1)",
+                "componentBrandEn": "Nexperia",
+                "componentLibraryType": "expand",
+                "stockCount": 1,
+                "minPurchaseNum": 92, "preMinPurchaseNum": 92, "leastPatchNumber": 5,
+                "encapsulationNumber": 5000, "lossNumber": 0,
+            },
+            {
+                "componentCode": "C2862344",
+                "minPurchaseNum": None, "preMinPurchaseNum": None, "leastPatchNumber": None,
+                "encapsulationNumber": None, "lossNumber": None,
+                "shopMinPurchaseNum": 0, "shopMaxPurchaseNum": "bad",
+            },
+        ]}}
+        first, second = parts(FakeSession(data), "C3")["parts"]
+        self.assertEqual(first["minPurchaseNum"], 92)
+        self.assertEqual(first["preMinPurchaseNum"], 92)
+        self.assertEqual(first["leastPatchNumber"], 5)
+        self.assertEqual(first["encapsulationNumber"], 5000)
+        self.assertEqual(first["lossNumber"], 0)  # zero is a real value, not an absence
+        self.assertIsNone(first["shopMinPurchaseNum"])  # this catalogue reply sent no pair
+        self.assertIsNone(first["shopMaxPurchaseNum"])
+        self.assertEqual(first["min_order"], 92)  # the documented keys stay untouched
+        self.assertEqual(first["reel_qty"], 5000)
+        self.assertIsNone(second["minPurchaseNum"])  # null is an absence
+        self.assertIsNone(second["preMinPurchaseNum"])
+        self.assertIsNone(second["leastPatchNumber"])
+        self.assertIsNone(second["encapsulationNumber"])
+        self.assertIsNone(second["lossNumber"])
+        self.assertEqual(second["shopMinPurchaseNum"], 0)  # zero survives
+        self.assertIsNone(second["shopMaxPurchaseNum"])  # a non-int is dropped, never guessed
+
 
 class RfqHistoryTest(unittest.TestCase):
     def test_history_calls_endpoint_and_returns_page(self):
