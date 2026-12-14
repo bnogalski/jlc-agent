@@ -54,14 +54,17 @@ class ToolsTest(unittest.TestCase):
     def test_only_reads_claim_to_be_read_only(self):
         read_only = {n for n in self.tools if self.hints(n).get("readOnlyHint")}
         for name in ("jlc_api_write", "jlc_message", "jlc_quote", "jlc_start", "jlc_open", "jlc_trace",
-                     "jlc_cpl_check", "jlc_preflight", "jlc_rfq_apply_draft", "jlc_bom_tool_match"):
+                     "jlc_cpl_check", "jlc_preflight", "jlc_rfq_apply_draft", "jlc_bom_tool_match",
+                     "jlc_ui_click"):
             self.assertNotIn(name, read_only)
         for name in ("jlc_orders", "jlc_order", "jlc_messages", "jlc_parts", "jlc_inventory",
                      "jlc_api", "jlc_endpoints", "jlc_rfq_order_guide", "jlc_rfq_read",
-                     "jlc_rfq_preview", "jlc_rfq_history", "jlc_global_search", "jlc_bom_tool_read"):
+                     "jlc_rfq_preview", "jlc_rfq_history", "jlc_global_search", "jlc_bom_tool_read",
+                     "jlc_screen_read"):
             self.assertIn(name, read_only)
         self.assertTrue(self.hints("jlc_api_write")["destructiveHint"])
         self.assertFalse(self.hints("jlc_bom_tool_match")["destructiveHint"])
+        self.assertFalse(self.hints("jlc_ui_click")["destructiveHint"])
 
     def test_rfq_profile_exposes_focused_tool_set(self):
         rfq_server = self.server.build_server("rfq")

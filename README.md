@@ -85,6 +85,7 @@ Then ask for things like "what is JLC waiting on me for?", "when will my assembl
 | Tool | What it does |
 |---|---|
 | `jlc_status`, `jlc_start`, `jlc_open` | Check or start JLCONE; show a batch or URL in its window |
+| `jlc_screen_read`, `jlc_ui_click` | Dump the active JLCONE card's DOM (interactive elements, headings, text); click one visible element by text, CSS selector or role+name, with the post-click state |
 | `jlc_orders`, `jlc_order` | Batches with what JLC waits on you for; one batch's production steps, ETA and timeline |
 | `jlc_track`, `jlc_confirmations`, `jlc_photos` | Tracking; what awaits your confirmation; finished-board photos and X-rays saved locally |
 | `jlc_bom`, `jlc_invoice` | Parts JLC bought and placed, at the price charged; invoice data |
@@ -108,6 +109,35 @@ Then ask for things like "what is JLC waiting on me for?", "when will my assembl
 | `jlc_api_write` | A call that changes the account, for changes you asked for |
 
 Read tools are annotated read-only. Everything else is not, so your client asks before running it.
+
+### Reading and clicking the JLCONE screen (full profile)
+
+Two escape-hatch tools for pages the named tools do not cover. Both work on the **active**
+(focused) jlcpcb.com card of JLCONE, through the same DevTools session as everything else:
+
+- **`jlc_screen_read(limit=40, text_limit=800)`** — dumps the card as the model can use it:
+  `url`, `title`, every visible interactive element (buttons, links, inputs, selects) with its
+  `tag`, `role`, visible `text`/label, `href`, input `type`, `name`, `id` and `disabled` state;
+  the visible `headings`; and the page's own `text` truncated to `text_limit` characters.
+  `limit` (1 to 200) caps the element list; `elements_total` and `elements_truncated` say what
+  was cut. DOM text only, never pixels; password-like inputs never expose their value.
+- **`jlc_ui_click(text=..., selector=..., role=..., name=...)`** — clicks one visible, enabled
+  element, addressed exactly one way: by its visible `text` (case-insensitive exact match, else
+  the unique nearest containment match), by a CSS `selector` that matches exactly one visible
+  element, or by `role` plus the element's `name`. Returns the element clicked, `url_before`,
+  `url_after` and a mini screen read (`screen`) so the effect is visible at once. An address
+  that matches nothing or several elements clicks nothing and returns the closest `candidates`
+  to choose from; a changed page is detected between resolving and clicking, and the click is
+  not retried blindly.
+
+`jlc_ui_click` **never clicks transactional controls** — checkout, payment, pay, add/save to
+cart, order placement, the Parts Request Quote form's submit — whatever the arguments: the
+request, the element it resolves to and the active card's URL are each checked, and a
+transactional target is refused before any connection or click with a message pointing at the
+semantic tools (`jlc_cart`, `jlc_quote`, `jlc_rfq_apply_draft`) and the account owner. Paying,
+checking out and ordering stay a person's job in the JLCONE window.
+
+These two tools exist only in the default `full` profile; `--profile rfq` does not expose them.
 
 ### Parts Request Quote primitives
 

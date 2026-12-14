@@ -29,7 +29,7 @@ from . import account, catalog
 from . import watch as watching
 from .app import PORT, SITE, JlcError, Session, api_path, classify, gate, open_tab, start, status
 from .quote import prepare, summary, trace
-from . import orient, preflight, rfq, rfq_attrition, rfq_global
+from . import orient, preflight, rfq, rfq_attrition, rfq_global, screen
 
 INSTRUCTIONS = """\
 Works with the user's JLCPCB account through JLCONE, JLC's desktop app, as the user sees it: orders
@@ -70,6 +70,13 @@ For Global Sourcing and BOM Tool matching:
   uploaded BOM Tool files when `list_files=True` or no BOM tab is open).
 - jlc_bom_tool_match (only when the user asks) matches a BOM row to a Global Sourcing offer or JLCPCB
   part, verifies on readback, and refreshes the open BOM Tool tab.
+
+When a JLCONE page the named tools do not cover is what matters, jlc_screen_read dumps the active
+card's DOM (URL, title, interactive elements with text and role, headings, truncated text) and
+jlc_ui_click clicks one visible element there by text, CSS selector, or role+name, returning the
+post-click state; an unmatched or ambiguous address returns candidates to choose from. jlc_ui_click
+never clicks transactional controls (checkout, payment, cart, order placement, RFQ submit): it
+refuses them before connecting; a person finishes those in JLCONE.
 
 For anything the named tools do not cover, find the call with jlc_endpoints and make it with jlc_api;
 jlc_trace shows exactly what a page sends when the user does something once in the app."""
@@ -175,6 +182,34 @@ def jlc_open(what: str, wait_ready: bool = True) -> dict:
     """Open a named shortcut ('order_guide', 'request_quote', 'bom_tool'), an order batch (W...),
     or any jlcpcb.com URL in JLCONE. Returns {what, url, opened, already_open}."""
     return rfq.open_page(what, wait_ready=wait_ready)
+
+
+@tool(READ, "Read the JLCONE screen")
+def jlc_screen_read(limit: int = 40, text_limit: int = 800) -> dict:
+    """Dump the active JLCONE card's DOM for pages the named tools do not cover: URL, title, every
+    visible interactive element (buttons, links, inputs, selects) with its tag, role, text or label,
+    href, input type, name and disabled state, the visible headings, and the page's own text
+    truncated. `limit` caps the element list (1 to 200, default 40; elements_total and
+    elements_truncated say what was cut) and `text_limit` the text (1 to 4000, default 800).
+    DOM text only, never pixels; password-like inputs never expose their value. Use this before
+    jlc_ui_click to see what is on the card."""
+    return screen.read(limit, text_limit)
+
+
+@tool(CHANGE, "Click in JLCONE")
+def jlc_ui_click(text: str | None = None, selector: str | None = None, role: str | None = None,
+                 name: str | None = None) -> dict:
+    """Click one visible, enabled element of the active JLCONE card: by `text` (its visible label;
+    case-insensitive exact match, else the unique nearest containment match), by `selector` (a CSS
+    selector that must match exactly one visible element), or by `role` plus its `name` (the
+    element's accessible role and label). Returns the element clicked, the card's URL before and
+    after, and a mini screen read (URL, title, elements, headings, text) so the effect is visible
+    at once. An address that matches nothing or several elements clicks nothing and returns the
+    closest candidates to choose from. Transactional controls -- checkout, payment, pay, add or
+    save to cart, order placement, the RFQ form's submit -- are refused before any connection or
+    click, whatever the arguments: finish those in the JLCONE window, or with the semantic tools
+    (jlc_cart, jlc_quote, jlc_rfq_apply_draft) / the account owner."""
+    return screen.click(text=text, selector=selector, role=role, name=name)
 
 
 # --- orders ----------------------------------------------------------------------------------
