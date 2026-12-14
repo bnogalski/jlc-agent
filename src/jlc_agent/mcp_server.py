@@ -57,9 +57,11 @@ For Parts Request Quote (RFQ):
   remove the row, or skip the position there, before applying; jlc_rfq_history reads past submitted
   RFQ quotes.
 - Only after explicit user approval of the preview diff, call jlc_rfq_apply_draft with the exact digest,
-  parts, owned_rows, remove_rows, and clear_rows. Never submit. A stop in the part lookup phase adds
-  a hint naming the row and code that never resolved plus the recovery payloads (remove_rows with an
-  empty code, or clear_rows).
+  parts, owned_rows, remove_rows, and clear_rows. Never submit. A part lookup that times out gets one
+  automatic page reload first (a form frozen after long JLCONE uptime revives; the report says
+  recovered/self_heal); if it still stops, the hint names the row and code that never resolved plus
+  the recovery payloads (remove_rows with an empty code, or clear_rows), blaming the frozen page for
+  a catalogue code and the Global Sourcing namespace for the rest.
 
 For Global Sourcing and BOM Tool matching:
 - jlc_global_search searches across selected or all distributors (pass `keyword=""` to list providers).
@@ -93,7 +95,8 @@ jlc_bom_tool_read and bind rows (with user approval) via jlc_bom_tool_match. For
 jlc_rfq_order_guide, jlc_rfq_read, then jlc_rfq_preview, which live-checks every part code against
 the SMT catalogue in part_status ('catalog' is safe; 'global_sourcing' or missing codes will not
 resolve -- swap, remove, or skip them there) -> explicit user approval -> jlc_rfq_apply_draft (never
-submits; a lookup stop names the row, the code and the recovery payloads), and jlc_rfq_history."""
+submits; a frozen part lookup self-heals with one page reload and reports recovered/self_heal, and a
+stop names the row, the code, and the recovery payloads), and jlc_rfq_history."""
 
 RFQ_PROFILE_TOOLS = frozenset({
     "jlc_status",
@@ -407,11 +410,16 @@ def jlc_rfq_apply_draft(parts: list[dict] | None = None, digest: str = "",
                         remove_rows: list[dict] | None = None,
                         clear_rows: list[dict] | None = None) -> dict:
     """After user approval, apply the preview digest with identical parts, ownership, remove_rows,
-    and clear_rows. May leave partial edits if the form changes or lookup fails; a stop in the
-    part lookup phase adds a hint naming the exact row and code that never resolved plus the
-    recovery payloads (remove_rows with an empty code, or clear_rows) -- inspect the report
-    instead of retrying blindly. Never submits the RFQ. The user reviews and submits manually if
-    they choose."""
+    and clear_rows. May leave partial edits if the form changes or lookup fails. A part lookup that
+    times out gets exactly one automatic page reload (E2E 2026-12-14: the form's JS can freeze
+    after a long JLCONE uptime while the page still renders normally) and the remaining steps are
+    replanned against the reloaded page -- a recovery the report marks recovered: true /
+    self_heal. A stop in the part lookup phase still adds a hint naming the exact row and code
+    that never resolved plus the recovery payloads (remove_rows with an empty code, or
+    clear_rows), and the hint's cause follows the code's catalogue route: a 'catalog' code points
+    at the frozen page, a Global Sourcing code at the namespace -- inspect the report instead of
+    retrying blindly. Never submits the RFQ. The user reviews and submits manually if they
+    choose."""
     return rfq.apply_draft(parts, digest, owned_rows, remove_rows, clear_rows)
 
 

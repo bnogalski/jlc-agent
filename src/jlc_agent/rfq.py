@@ -38,6 +38,13 @@ LOOKUP_TIMEOUT = 45.0
 # Before declaring applied, the final sweep re-asserts the approved values until a stable
 # readback matches the draft, using the same generous deadline class as the lookup phase.
 SWEEP_TIMEOUT = 45.0
+# E2E 2026-12-14: after a long JLCONE uptime (the RFQ page open overnight) the form's own JS
+# can freeze -- the page renders normally, the typed code lands in the row, but the site's part
+# lookup never reacts, and a Page.reload of the request-quote tab revives it (the same code then
+# applies at once). When the part-lookup wait times out, apply_draft attempts exactly one such
+# reload, waits for the form to read back (the readiness contract open_page applies to
+# 'request_quote'), replans the approved payload against the reloaded state, and continues.
+SELF_HEAL_RENDER_TIMEOUT = 25.0
 
 # Keep the observation and the precondition for a DOM edit in the same JS turn.
 # No persistent helpers, navigation, generic button names, or network calls.
@@ -165,6 +172,10 @@ def _digest(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+class _WaitTimeout(JlcError):
+    """Draft.wait's own deadline passed; the message is the usual RFQ timeout text."""
+
+
 def _target() -> dict:
     if not devtools_up():
         raise JlcError("JLCONE is not running with the DevTools port; open the RFQ page manually.")
@@ -217,7 +228,7 @@ class Draft:
             if state := check():
                 return state
             self.cdp.pump(0.25)
-        raise JlcError(f"RFQ timed out waiting for {what}.")
+        raise _WaitTimeout(f"RFQ timed out waiting for {what}.")
 
     def settle(self) -> None:
         self.cdp.pump(0.25)
@@ -534,17 +545,68 @@ def _part_statuses(parts: list[dict]) -> list[dict]:
     return [statuses[part["code"]] for part in parts]
 
 
-def _recovery_hint(step: dict) -> str:
-    """The actionable message for a part the form's own lookup never resolved."""
+def _recovery_hint(step: dict, route: dict | None = None, reloaded: bool = False,
+                   free_text: bool = True) -> str:
+    """The actionable message for a part the form's own lookup never resolved.
+
+    Which cause the message names comes from the code's catalogue route: a code the
+    catalogue confirms (status 'catalog') is fillable, so an unresolved lookup points at
+    the page's own form JS going stale after a long uptime -- the page still renders
+    normally while its lookup never reacts, and a Page.reload revives it (E2E 2026-12-14)
+    -- while a code outside the catalogue (the Global Sourcing namespace) simply never
+    resolves there. The message never blames the catalogue for a code it contains.
+    """
     code, row = step["code"], step["row"]
-    return (f"Row {row} never resolved code {code}: the RFQ form only fills codes that exist in "
-            f"JLCPCB's SMT catalogue (the index jlc_parts searches), and {code} has no exact match "
-            f"there -- Global Sourcing componentCodes (jlc_global_search offers) never resolve. "
-            f"The row now holds unresolved free text that blocks every later preview until it is "
-            f"addressed. Recover with remove_rows=[{{row: {row}, code: ''}}] (drop the row), "
-            f"clear_rows=[{{row: {row}}}] followed by a catalogue code (swap it), or a removal plus "
-            f"dropping the part from parts (skip the position); then re-run jlc_rfq_preview, whose "
-            f"part_status flags such codes before an apply.")
+    status = (route or {}).get("status")
+    if status == "catalog":
+        head = (f"Row {row} never resolved code {code}, which the SMT catalogue does contain "
+                f"(part_status route: catalog), so the code itself is fillable: the likeliest "
+                f"cause is the form's own JS frozen after a long JLCONE uptime -- the page "
+                f"renders normally with no dialog open, yet its part lookup never reacts "
+                f"(E2E 2026-12-14). ")
+        if reloaded:
+            head += ("This apply already reloaded the page once (self_heal) and the lookup "
+                     "still did not resolve: reopen the RFQ page in JLCONE, re-run "
+                     "jlc_rfq_preview for a fresh digest, and apply again. ")
+        else:
+            head += ("Reload the RFQ page, re-run jlc_rfq_preview for a fresh digest, and "
+                     "apply again. ")
+    elif status in ("global_sourcing", "not_in_smt_catalog", "not_found"):
+        head = (f"Row {row} never resolved code {code}: the RFQ form only fills codes that "
+                f"exist in JLCPCB's SMT catalogue (the index jlc_parts searches), and {code} "
+                f"has no exact match there -- Global Sourcing componentCodes "
+                f"(jlc_global_search offers) never resolve. ")
+    else:
+        reason = f" ({route['reason']})" if route and route.get("reason") else ""
+        head = (f"Row {row} never resolved code {code} and its catalogue route could not be "
+                f"verified{reason}, so both causes are open: either {code} has no exact match "
+                f"in JLCPCB's SMT catalogue (Global Sourcing componentCodes never resolve "
+                f"there) or the form's own JS froze after a long uptime (E2E 2026-12-14: a "
+                f"page reload revived it). Check the code with jlc_parts, then reload the "
+                f"page and re-run jlc_rfq_preview for a fresh digest. ")
+    if free_text:
+        tail = (f"The row now holds unresolved free text that blocks every later preview until "
+                f"it is addressed. Recover with remove_rows=[{{row: {row}, code: ''}}] (drop the "
+                f"row), clear_rows=[{{row: {row}}}] followed by a catalogue code (swap it), or a "
+                f"removal plus dropping the part from parts (skip the position); then re-run "
+                f"jlc_rfq_preview, whose part_status flags such codes before an apply.")
+    else:
+        tail = ("The reload already wiped the row's free text, so nothing blocks a fresh "
+                "preview: re-run jlc_rfq_preview for a fresh digest and apply again.")
+    return head + tail
+
+
+def _stop_route(code: str) -> dict | None:
+    """The stopped code's catalogue route for the recovery hint, or None when unknown.
+
+    The same live check jlc_rfq_preview's part_status makes, so the hint names the cause
+    the catalogue actually supports. A failed check is None -- never guessed.
+    """
+    try:
+        statuses = _part_statuses([{"code": code}])
+    except Exception:
+        return None
+    return statuses[0] if statuses else None
 
 
 def preview(parts: list[dict] | None = None, owned_rows: list[dict] | None = None,
@@ -626,6 +688,17 @@ def _lookup_step(draft: Draft, before: dict, index: int, code: str, qty: str,
             raise JlcError(f"RFQ expanded selector for {code} in row {index + 1} did not confirm selection.")
         picked[0] = True
         return None
+
+
+def _apply_lookup(draft: Draft, state: dict, step: dict) -> dict:
+    """Type the step's code into its row and wait for the site's own part lookup to resolve it."""
+    code, i = step["code"], step["row"] - 1
+    qty = str(step["quantity"])
+    draft.edit("mpn", state, i, code)
+    picked = [False]
+    return draft.wait(lambda: _lookup_step(draft, state, i, code, qty, picked),
+                      f"exact code {code} and its quantity input in row {i + 1}",
+                      timeout=LOOKUP_TIMEOUT)
 
 
 def _desired_fields(step: dict) -> set:
@@ -729,9 +802,75 @@ def _final_sweep(draft: Draft, state: dict, steps: list[dict]) -> dict:
             state = readback
 
 
+def _await_rendered(draft: Draft, after: str, timeout: float = SELF_HEAL_RENDER_TIMEOUT) -> dict:
+    """Wait until the reloaded RFQ form reads back with rows, then return the full snapshot.
+
+    The readiness contract is the one open_page waits on for 'request_quote': the form
+    script answers a read with at least one row. Reads fail transiently while the reload
+    rebuilds the page, so each failure is retried until the deadline instead of being
+    treated as a verdict.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            form = draft.form("read")
+        except JlcError:
+            form = None
+        if form is not None and len(form.get("rows") or []) >= 1:
+            return draft.snapshot()
+        if time.monotonic() >= deadline:
+            raise JlcError(f"RFQ page did not become readable within {int(timeout)} s after {after}; "
+                           "inspect the page in JLCONE.")
+        draft.cdp.pump(0.25)
+
+
+def _healed_plan(fresh: dict, parts: list[dict], owned: list[dict], removals: list[dict],
+                 clears: list[dict], verified: list[dict]) -> dict:
+    """Re-plan the approved payload against the post-reload state.
+
+    The reload wipes the stop row's unresolved free text (it was never sent to the server)
+    while the rows the apply already resolved come back from the server, so the remaining
+    steps are recomputed from the actual state: rows the apply filled and the server
+    returned are declared owned wherever they came back, completed clear and remove steps
+    are not repeated, and a row the server lost is simply re-filled by its part. Any real
+    inconsistency (a lost owned row, a row that came back unresolved, duplicates) fails
+    closed instead of being guessed.
+    """
+    done = {item["row"] for item in verified if item["action"] in ("clear", "remove")}
+    remaining_clears = [item for item in clears if item["row"] not in done]
+    remaining_removals = [item for item in removals if item["row"] not in done]
+    index = {}
+    for i, row in enumerate(fresh["rows"], 1):
+        if row["code"]:
+            if row["code"] in index:
+                raise JlcError(f"Duplicate existing RFQ code {row['code']} in rows "
+                               f"{index[row['code']]} and {i} after the recovery reload.")
+            index[row["code"]] = i
+    healed_owned = list(owned)
+    owned_codes = {item["code"] for item in owned}
+    for item in verified:
+        # A fill the apply already verified comes back resolved: it needs ownership at
+        # wherever the server returned it, or the re-plan would refuse the code.
+        if item["action"] in ("fill_empty", "add") and item["code"] not in owned_codes:
+            i = index.get(item["code"])
+            if i is not None:
+                healed_owned.append({"row": i, "code": item["code"]})
+                owned_codes.add(item["code"])
+    return _plan(fresh, parts, healed_owned, remaining_removals, remaining_clears)
+
+
 def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: list[dict] | None = None,
                 remove_rows: list[dict] | None = None, clear_rows: list[dict] | None = None) -> dict:
-    """Edit the approved draft without submitting it."""
+    """Edit the approved draft without submitting it.
+
+    A part lookup that times out gets exactly one automatic recovery (E2E 2026-12-14): the
+    request-quote page is reloaded, the remaining steps are replanned against the reloaded
+    state (the reload wipes the stop row's unresolved free text; rows the apply already
+    resolved come back from the server), and execution continues from there -- reported
+    with recovered: true. A lookup that still never resolves stops with a hint whose cause
+    follows the code's catalogue route: a catalogue code points at the frozen page, a code
+    outside the catalogue at the Global Sourcing namespace.
+    """
     parts, owned, removals, clears = _inputs(parts, owned_rows, remove_rows, clear_rows)
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise JlcError("An exact RFQ preview digest is required.")
@@ -747,10 +886,21 @@ def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: l
         step = None
         phase = "initial state"
         last_edit = None
+        self_heal: dict | None = None
+        healed_code: str | None = None
+        steps = plan["steps"]
+        index = 0
         try:
-            for step in plan["steps"]:
+            while index < len(steps):
+                step = steps[index]
+                index += 1
                 code, i = step["code"], step["row"] - 1
                 action = step["action"]
+                if self_heal is not None and action == "keep" and any(v["code"] == code for v in verified):
+                    # The reload returned this code's row already resolved; a keep step for it
+                    # would only re-affirm what an earlier pass verified, and the final sweep
+                    # still validates its approved values.
+                    continue
                 if action == "clear":
                     # clear_rows: wipe the unresolved free text so the row returns to blank.
                     phase = "clear unresolved row"
@@ -786,11 +936,25 @@ def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: l
                     if not _blank(state["rows"][i]):
                         raise JlcError(f"RFQ row {i + 1} is no longer empty.")
                     last_edit = dict(step, phase=phase)
-                    draft.edit("mpn", state, i, code)
-                    picked = [False]
-                    state = draft.wait(lambda: _lookup_step(draft, state, i, code, qty, picked),
-                                       f"exact code {code} and its quantity input in row {i + 1}",
-                                       timeout=LOOKUP_TIMEOUT)
+                    try:
+                        state = _apply_lookup(draft, state, step)
+                    except _WaitTimeout:
+                        if self_heal is not None:
+                            raise  # one recovery per apply, never a loop
+                        self_heal = {"action": "page_reload", "recovered": False}
+                        healed_code = code
+                        draft.cdp.send("Page.reload", {"ignoreCache": True})
+                        fresh = _await_rendered(draft, "the self-heal page reload")
+                        if fresh["account"] != state["account"]:
+                            raise JlcError("The RFQ account changed after the recovery reload; "
+                                           "no further draft edits were made.") from None
+                        try:
+                            plan = _healed_plan(fresh, parts, owned, removals, clears, verified)
+                        except JlcError as error:
+                            raise JlcError(f"The recovery reload left the draft unplannable: "
+                                           f"{error}") from None
+                        state, steps, index = fresh, plan["steps"], 0
+                        continue
                 if action != "keep":
                     if action in ("add", "fill_empty", "update_quantity") or state["rows"][i]["quantity"] != qty:
                         phase = "quantity"
@@ -817,25 +981,43 @@ def apply_draft(parts: list[dict] | None = None, digest: str = "", owned_rows: l
                         assert readback is not None
                         state = readback
                 verified.append(step)
+                if self_heal is not None and not self_heal["recovered"] and code == healed_code:
+                    self_heal["recovered"] = True  # the reload revived the page's own lookup
             step, phase = None, "final sweep"
-            final = _final_sweep(draft, state, plan["steps"])
-            return {"status": "applied", "verified": verified, "draft": _public(final), "submitted": False}
+            final = _final_sweep(draft, state, steps)
+            report = {"status": "applied", "verified": verified, "draft": _public(final), "submitted": False}
+            if self_heal is not None:
+                report["recovered"] = self_heal["recovered"]
+                report["self_heal"] = dict(self_heal)
+            return report
         except Exception as error:
             # Transport can fail after the browser already ran a command. Do not retry or undo it.
             report = {"status": "stopped", "verified": verified, "stopped_at": {"step": step, "phase": phase},
                       "last_edit_attempt": last_edit, "error": str(error) if isinstance(error, JlcError) else
                       f"RFQ operation failed ({type(error).__name__}); inspect the open draft manually.",
                       "submitted": False}
-            if phase == "part lookup" and step is not None:
-                # The stop an unresolved code causes is recoverable; say exactly how (E2E
-                # 2026-12-13: the model had to guess, and every guess was rejected).
-                report["hint"] = _recovery_hint(step)
+            observed = None
             try:
                 observed = draft.snapshot()
-                if all(observed[k] == state[k] for k in ("target", "account", "document")):
-                    report["draft"] = _public(observed)
             except Exception:
                 pass  # e.g. the open selector prevents further safe reads
+            if observed is not None and all(observed[k] == state[k] for k in ("target", "account", "document")):
+                report["draft"] = _public(observed)
+            if self_heal is not None:
+                report["self_heal"] = dict(self_heal)
+            if phase == "part lookup" and step is not None:
+                # The stop an unresolved code causes is recoverable; say exactly how (E2E
+                # 2026-12-13: the model had to guess, and every guess was rejected). The
+                # cause comes from the code's live catalogue route, never a guess (E2E
+                # 2026-12-14: a catalogue code froze the page, and the old text blamed the
+                # catalogue for a code it contains).
+                free_text = True
+                if observed is not None:
+                    observed_row = observed["rows"][step["row"] - 1] \
+                        if step["row"] <= len(observed["rows"]) else {}
+                    free_text = bool(observed_row.get("mpn")) and not _code(observed_row.get("code"))
+                report["hint"] = _recovery_hint(step, _stop_route(step["code"]),
+                                                reloaded=self_heal is not None, free_text=free_text)
             return report
 
 

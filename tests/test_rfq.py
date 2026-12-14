@@ -39,6 +39,16 @@ class FakeCdp:
         self.late_fill = None
         self.skip_late_fill_read = False
         self.quantity_edit_count = 0
+        # E2E 2026-12-14: the form's own JS frozen after a long uptime. The page renders and
+        # edits land, but the site's part lookup never reacts; a Page.reload revives it.
+        self.stale_js = False
+        self.revive_on_reload = True
+        self.freeze_after_resolves = None  # freeze once this many lookups have resolved
+        self.resolved_count = 0
+        self.froze_once = False  # freeze_after_resolves fires a single time, mid-apply
+        self.reloads = []  # every Page.reload this fake received
+        self.rendering = 0
+        self.reload_render_pumps = 2  # reads fail for this many pumps after a reload
 
     def __enter__(self):
         return self
@@ -47,10 +57,30 @@ class FakeCdp:
         pass
 
     def send(self, method, params):
+        if method == 'Page.reload':
+            assert params == {'ignoreCache': True}
+            self.reloads.append(dict(params))
+            # The fresh document: new timeOrigin, no pending lookup, no open selector, and
+            # the stop row's unresolved free text (never sent to the server) wiped clean.
+            self.document += 1
+            self.pending = None
+            self.expanded_open = False
+            for r in self.rows:
+                if not r['code'] and r['mpn']:
+                    r['mpn'] = ''
+            if self.revive_on_reload:
+                self.stale_js = False
+            self.rendering = self.reload_render_pumps
+            return {}
         assert method == 'Network.getCookies' and params == {'urls': [rfq.URL]}
         return {'cookies': [{'name': 'jlc_session_customer_code', 'value': self.customer}]}
 
     def pump(self, seconds):
+        if self.rendering > 0:
+            self.rendering -= 1
+            return
+        if self.stale_js:
+            return  # the frozen form's own lookup never reacts
         if self.pending:
             # A slow part search: the pending lookup resolves only after this many pumped
             # event batches (each pump is one 0.25 s wait tick in the mocked clock).
@@ -64,6 +94,11 @@ class FakeCdp:
                 update['quantity'] = '1'
             self.rows[index].update(update)
             self.pending = None
+            self.resolved_count += 1
+            if (self.freeze_after_resolves is not None and not self.froze_once
+                    and self.resolved_count >= self.freeze_after_resolves):
+                self.stale_js = True
+                self.froze_once = True
 
     def evaluate(self, expression, timeout):
         script, args = expression.rsplit('(...', 1)
@@ -71,6 +106,8 @@ class FakeCdp:
         url, action, expected, i, value = json.loads(args[:-1])
         if self.url != url:
             return {'error': 'RFQ page URL changed'}
+        if self.rendering > 0:
+            return {'error': 'RFQ page is still rendering after its reload'}
         if self.error:
             return {'error': self.error}
         if action == 'select_expanded':
